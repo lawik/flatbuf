@@ -63,6 +63,9 @@ defmodule Flatbuf.Test.Upstream do
   Strip line numbers and absolute paths so the manifest stays stable
   across machines and across upstream re-numbering.
   """
+  def normalize_error({:in_file, path, reason}),
+    do: {:in_file, relativize(path), normalize_error(reason)}
+
   def normalize_error(reason) do
     reason
     |> normalize_token_payload()

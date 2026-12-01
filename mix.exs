@@ -1,6 +1,8 @@
 defmodule Flatbuf.MixProject do
   use Mix.Project
 
+  @version "0.1.0"
+
   @description """
   Pure-Elixir FlatBuffers with compile-time, file-emitting codegen.
   Generated modules have no runtime dependency on :flatbuf.
@@ -9,7 +11,10 @@ defmodule Flatbuf.MixProject do
   def project do
     [
       app: :flatbuf,
-      version: "0.1.0",
+      version: @version,
+      # 1.18 is the real floor: generated code uses the built-in `JSON`
+      # module, which landed in Elixir 1.18. CI runs the suite on 1.18
+      # and 1.19 so the claim is tested, not just asserted.
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
@@ -46,7 +51,8 @@ defmodule Flatbuf.MixProject do
     [
       main: "readme",
       extras: ["README.md", "CHANGELOG.md"],
-      source_url: "https://github.com/lawik/flatbuf"
+      source_url: "https://github.com/lawik/flatbuf",
+      source_ref: "v#{@version}"
     ]
   end
 

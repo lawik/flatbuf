@@ -76,7 +76,8 @@ By design:
   renames leave old files behind. Use the `:flatbuf` Mix compiler if
   you want stale-output cleanup.
 - `force_align` on tables — ignored (as `flatc` does); honored on
-  structs and vectors.
+  structs and vectors, except values above 4 on vectors of offset
+  types (strings, tables), which are silently ignored.
 - Encoding ignores unknown keys in input maps; missing keys take the
   schema defaults.
 

@@ -55,8 +55,18 @@ jobs:
 
   test-offline:
     # No corpus, no flatc: the suite must still pass (corpus-gated
-    # modules skip themselves). This is the fresh-clone experience.
+    # modules skip themselves). This is the fresh-clone experience, run
+    # across the supported Elixir range to back the `~> 1.18` floor in
+    # mix.exs.
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - elixir: "1.18"
+            otp: "27"
+          - elixir: "1.19"
+            otp: "28"
     steps:
       - uses: actions/checkout@v5
 
@@ -64,8 +74,8 @@ jobs:
         id: beam
         uses: erlef/setup-beam@v1
         with:
-          elixir-version: ${{ env.ELIXIR_VERSION }}
-          otp-version: ${{ env.OTP_VERSION }}
+          elixir-version: ${{ matrix.elixir }}
+          otp-version: ${{ matrix.otp }}
 
       - name: Cache deps and build
         uses: actions/cache@v5

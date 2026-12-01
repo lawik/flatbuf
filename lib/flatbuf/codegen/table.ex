@@ -178,7 +178,7 @@ defmodule Flatbuf.Codegen.Table do
   end
 
   defp default_enum_value(fqn, schema) do
-    case Schema.fetch(schema, fqn) do
+    case Schema.get(schema, fqn) do
       %SchemaEnum{bit_flags?: true} -> []
       %SchemaEnum{variants: [{name, _} | _]} -> name
       %SchemaEnum{variants: []} -> nil
@@ -188,18 +188,18 @@ defmodule Flatbuf.Codegen.Table do
   defp explicit_enum_default(fqn, name, schema) do
     atom = resolve_enum_ident(fqn, name, schema)
 
-    case Schema.fetch(schema, fqn) do
+    case Schema.get(schema, fqn) do
       %SchemaEnum{bit_flags?: true} -> [atom]
       _ -> atom
     end
   end
 
   defp int_enum_default(fqn, n, schema) do
-    case Schema.fetch(schema, fqn) do
+    case Schema.get(schema, fqn) do
       %SchemaEnum{bit_flags?: true} ->
         # Decompose into flag list using the same logic the runtime decoder will.
         import Bitwise
-        %SchemaEnum{variants: vs} = Schema.fetch(schema, fqn)
+        %SchemaEnum{variants: vs} = Schema.get(schema, fqn)
         for {atom, v} <- vs, v != 0 and (n &&& v) == v, do: atom
 
       _ ->
@@ -231,7 +231,7 @@ defmodule Flatbuf.Codegen.Table do
   end
 
   defp resolve_enum_ident(fqn, name, schema) do
-    %SchemaEnum{variants: variants} = Schema.fetch(schema, fqn)
+    %SchemaEnum{variants: variants} = Schema.get(schema, fqn)
     atom = String.to_atom(name)
 
     case Enum.find(variants, fn {n, _} -> n == atom end) do
@@ -241,7 +241,7 @@ defmodule Flatbuf.Codegen.Table do
   end
 
   defp int_to_enum_atom(fqn, n, schema) do
-    %SchemaEnum{variants: variants} = Schema.fetch(schema, fqn)
+    %SchemaEnum{variants: variants} = Schema.get(schema, fqn)
 
     case Enum.find(variants, fn {_, v} -> v == n end) do
       {atom, _} -> atom
@@ -300,7 +300,7 @@ defmodule Flatbuf.Codegen.Table do
   # table's `decode_at/2` result, or `nil`.
   defp keyed_lookup_accessor(f, schema, ns) do
     with {:vector, {:table, fqn}} <- f.type,
-         %Table{} = inner <- Schema.fetch(schema, fqn),
+         %Table{} = inner <- Schema.get(schema, fqn),
          key_field when not is_nil(key_field) <-
            Enum.find(inner.fields, fn kf -> Map.get(kf.attributes, :key, false) end) do
       mod = fqn_to_module(fqn, ns)
@@ -480,7 +480,7 @@ defmodule Flatbuf.Codegen.Table do
               decode_vector_expr(inner, schema, ns)
 
             {:enum, fqn} ->
-              %SchemaEnum{underlying_type: u} = Schema.fetch(schema, fqn)
+              %SchemaEnum{underlying_type: u} = Schema.get(schema, fqn)
               "#{fqn_to_module(fqn, ns)}.from_value(Wire.read_#{u}(buf, pos + o))"
 
             {:struct, fqn} ->
@@ -506,14 +506,14 @@ defmodule Flatbuf.Codegen.Table do
            "Wire.read_string_at(buf, Wire.follow_uoffset(buf, Wire.vector_elem_pos(abs, i, 4)))"}
 
         {:enum, fqn} ->
-          %SchemaEnum{underlying_type: u} = Schema.fetch(schema, fqn)
+          %SchemaEnum{underlying_type: u} = Schema.get(schema, fqn)
           sz = Schema.scalar_size(u)
 
           {sz, sz,
            "#{fqn_to_module(fqn, ns)}.from_value(Wire.read_#{u}(buf, Wire.vector_elem_pos(abs, i, #{sz})))"}
 
         {:struct, fqn} ->
-          %SchemaStruct{size: sz, align: al} = Schema.fetch(schema, fqn)
+          %SchemaStruct{size: sz, align: al} = Schema.get(schema, fqn)
 
           {sz, al,
            "#{fqn_to_module(fqn, ns)}.decode_at(buf, Wire.vector_elem_pos(abs, i, #{sz}))"}
@@ -523,10 +523,9 @@ defmodule Flatbuf.Codegen.Table do
            "#{fqn_to_module(fqn, ns)}.decode_at(buf, Wire.follow_uoffset(buf, Wire.vector_elem_pos(abs, i, 4)))"}
 
         {:union, _fqn} ->
-          # Vectors of unions are Phase 3 — they use two parallel
-          # vtable slots (a `[u8]` of discriminators and a `[uoffset]`
-          # of values). Emit a stub that decodes to nil so the table's
-          # other fields still work; full support comes later.
+          # Unreachable: vectors of unions take the dedicated
+          # parallel-vector decode path before generic vector handling.
+          # This clause only keeps the type dispatch total.
           {4, 4, "nil"}
       end
 
@@ -600,7 +599,17 @@ defmodule Flatbuf.Codegen.Table do
         {:error, :truncated_size_prefix}
       end
 
-      @doc \"Encode a value to a complete buffer with this table as the root.\"
+      @doc \"\"\"
+      Encode a value to a complete buffer with this table as the root.
+
+      Never raises: a missing required field, an out-of-range or
+      wrong-typed scalar, or any other malformed input map comes back
+      as `{:error, reason}`. Scalar/required problems carry a precise
+      tagged reason (`{:invalid_scalar, ...}`, `{:flatbuf_required, ...}`);
+      other structural mistakes (a bad enum/union variant, a non-list
+      where a vector is expected) come back as
+      `{:error, {:invalid_input, exception}}`.
+      \"\"\"
       @spec encode(t() | map()) :: {:ok, binary()} | {:error, term()}
       def encode(value) when is_map(value) do
         try do
@@ -608,6 +617,9 @@ defmodule Flatbuf.Codegen.Table do
           {builder, root_addr} = build(builder, value)
           builder = Wire.finish(builder, root_addr, #{finish_opts})
           {:ok, Wire.to_binary(builder)}
+        rescue
+          e in [FunctionClauseError, CaseClauseError, ArgumentError, KeyError] ->
+            {:error, {:invalid_input, e}}
         catch
           {:flatbuf_required, _} = err -> {:error, err}
           {:scalar_out_of_range, _, _, _} = err -> {:error, err}
@@ -615,7 +627,7 @@ defmodule Flatbuf.Codegen.Table do
         end
       end
 
-      @doc \"Encode the value with a leading 4-byte size prefix.\"
+      @doc \"Encode the value with a leading 4-byte size prefix. See `encode/1`.\"
       @spec encode_size_prefixed(t() | map()) :: {:ok, binary()} | {:error, term()}
       def encode_size_prefixed(value) when is_map(value) do
         try do
@@ -623,6 +635,9 @@ defmodule Flatbuf.Codegen.Table do
           {builder, root_addr} = build(builder, value)
           builder = Wire.finish(builder, root_addr, #{sp_finish_opts})
           {:ok, Wire.to_binary(builder)}
+        rescue
+          e in [FunctionClauseError, CaseClauseError, ArgumentError, KeyError] ->
+            {:error, {:invalid_input, e}}
         catch
           {:flatbuf_required, _} = err -> {:error, err}
           {:scalar_out_of_range, _, _, _} = err -> {:error, err}
@@ -696,14 +711,18 @@ defmodule Flatbuf.Codegen.Table do
 
       Validates the leading u32 size, then runs `verify/2` on the body
       (same options, same `:ok | {:error, reason, path}` contract).
+      Bytes beyond the declared size are ignored, mirroring
+      `decode_size_prefixed/1` — size-prefixed framing exists so several
+      buffers can share one stream, so trailing bytes are the next
+      message, not corruption.
       \"\"\"
       @spec verify_size_prefixed(binary(), keyword()) ::
               :ok | {:error, term(), [atom() | non_neg_integer()]}
       def verify_size_prefixed(buf, opts \\\\ [])
 
       def verify_size_prefixed(<<size::little-32, rest::binary>>, opts)
-          when byte_size(rest) == size do
-        verify(rest, opts)
+          when byte_size(rest) >= size do
+        verify(binary_part(rest, 0, size), opts)
       end
 
       def verify_size_prefixed(<<size::little-32, rest::binary>>, _opts) do
@@ -790,7 +809,7 @@ defmodule Flatbuf.Codegen.Table do
   # structs, sorted by the table's `(key)` field. If `fqn` has no key
   # field, the list is left as-is (no-op).
   defp sort_by_key_step(fqn, schema) do
-    case Schema.fetch(schema, fqn) do
+    case Schema.get(schema, fqn) do
       %Table{fields: fields} ->
         case Enum.find(fields, fn f -> Map.get(f.attributes, :key, false) end) do
           nil ->
@@ -1072,7 +1091,7 @@ defmodule Flatbuf.Codegen.Table do
         """
 
       {:enum, fqn} ->
-        %SchemaEnum{underlying_type: u} = Schema.fetch(schema, fqn)
+        %SchemaEnum{underlying_type: u} = Schema.get(schema, fqn)
         sz = Schema.scalar_size(u)
         elem_align = max(sz, force)
         mod = fqn_to_module(fqn, ns)
@@ -1093,7 +1112,7 @@ defmodule Flatbuf.Codegen.Table do
         """
 
       {:struct, fqn} ->
-        %SchemaStruct{size: sz, align: al} = Schema.fetch(schema, fqn)
+        %SchemaStruct{size: sz, align: al} = Schema.get(schema, fqn)
         elem_align = max(al, force)
         mod = fqn_to_module(fqn, ns)
 
@@ -1208,7 +1227,7 @@ defmodule Flatbuf.Codegen.Table do
         """
 
       {:enum, fqn} ->
-        %SchemaEnum{underlying_type: u} = enum_rec = Schema.fetch(schema, fqn)
+        %SchemaEnum{underlying_type: u} = enum_rec = Schema.get(schema, fqn)
         optional? = f.default == :null
         default = default_value(f, schema)
         mod = fqn_to_module(fqn, ns)
@@ -1249,7 +1268,7 @@ defmodule Flatbuf.Codegen.Table do
         """
 
       {:struct, fqn} ->
-        %SchemaStruct{align: al} = Schema.fetch(schema, fqn)
+        %SchemaStruct{align: al} = Schema.get(schema, fqn)
         mod = fqn_to_module(fqn, ns)
 
         """
@@ -1279,7 +1298,7 @@ defmodule Flatbuf.Codegen.Table do
   # historically, wider when the schema declares an underlying type
   # (`union U : int { … }`).
   defp union_disc_info(fqn, schema) do
-    %SchemaUnion{underlying_type: u} = Schema.fetch(schema, fqn)
+    %SchemaUnion{underlying_type: u} = Schema.get(schema, fqn)
     {u, Schema.scalar_size(u)}
   end
 
@@ -1372,11 +1391,11 @@ defmodule Flatbuf.Codegen.Table do
         verify_inline_only_field(f, Schema.scalar_size(kind))
 
       {:enum, fqn} ->
-        %SchemaEnum{underlying_type: u} = Schema.fetch(schema, fqn)
+        %SchemaEnum{underlying_type: u} = Schema.get(schema, fqn)
         verify_inline_only_field(f, Schema.scalar_size(u))
 
       {:struct, fqn} ->
-        %SchemaStruct{size: sz} = Schema.fetch(schema, fqn)
+        %SchemaStruct{size: sz} = Schema.get(schema, fqn)
         verify_inline_only_field(f, sz)
 
       :string ->
@@ -1540,13 +1559,13 @@ defmodule Flatbuf.Codegen.Table do
        "(case Wire.verify_follow_uoffset(buf, elem_pos) do {:ok, sp} -> Wire.verify_string_at(buf, sp); e -> e end)"}
 
   defp vector_elem_verify({:enum, fqn}, schema, _ns) do
-    %SchemaEnum{underlying_type: u} = Schema.fetch(schema, fqn)
+    %SchemaEnum{underlying_type: u} = Schema.get(schema, fqn)
     sz = Schema.scalar_size(u)
     {sz, "Wire.verify_bounds(buf, elem_pos, #{sz})"}
   end
 
   defp vector_elem_verify({:struct, fqn}, schema, _ns) do
-    %SchemaStruct{size: sz} = Schema.fetch(schema, fqn)
+    %SchemaStruct{size: sz} = Schema.get(schema, fqn)
     {sz, "Wire.verify_bounds(buf, elem_pos, #{sz})"}
   end
 
@@ -1637,8 +1656,7 @@ defmodule Flatbuf.Codegen.Table do
           """
 
         _ ->
-          val = "Map.get(map, #{key})"
-          expr = from_json_value_expr(f.type, val, schema, ns)
+          expr = from_json_value_expr(f.type, "v", schema, ns)
           # `(hash: "fnv1_32")` accepts a JSON string at the input side
           # and hashes it. JSON values that are already integers pass
           # through `Wire.maybe_hash/2` unchanged.
@@ -1651,7 +1669,13 @@ defmodule Flatbuf.Codegen.Table do
                 "Wire.maybe_hash(#{expr}, #{inspect(String.to_atom(alg))})"
             end
 
-          "      #{f.name}: #{expr},\n"
+          # flatc omits default-valued fields from its JSON output, so
+          # a missing (or explicitly-null) key means "schema default",
+          # not nil — otherwise from_json |> encode would fail scalar
+          # validation on every omitted field.
+          default = inspect(default_value(f, schema))
+
+          "      #{f.name}: (case Map.get(map, #{key}) do nil -> #{default}; v -> #{expr} end),\n"
       end
     end)
   end
@@ -1677,7 +1701,8 @@ defmodule Flatbuf.Codegen.Table do
     "Enum.map(#{val} || [], fn v -> #{inner_expr} end)"
   end
 
-  # Phase 3 stub — vectors of unions emit nothing.
+  # Unreachable: union fields (and vectors of unions) are handled by
+  # the dedicated branches in `build_to_json_map`; kept for totality.
   defp to_json_value_expr({:union, _}, _val, _schema, _ns), do: "nil"
 
   defp from_json_value_expr({:scalar, k}, val, _, _ns) when k in [:f32, :f64] do
@@ -1701,6 +1726,8 @@ defmodule Flatbuf.Codegen.Table do
     "Enum.map(#{val} || [], fn v -> #{inner_expr} end)"
   end
 
+  # Unreachable: union fields (and vectors of unions) are handled by
+  # the dedicated branches in `build_from_json_map`; kept for totality.
   defp from_json_value_expr({:union, _}, _val, _schema, _ns), do: "nil"
 
   # -----------------------------------------------------------------------

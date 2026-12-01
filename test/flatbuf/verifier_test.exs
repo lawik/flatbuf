@@ -128,13 +128,23 @@ defmodule Flatbuf.VerifierTest do
     assert {:ok, %{value: 99}} = VerifyFid.Doc.decode_size_prefixed(bin)
   end
 
-  test "verify_size_prefixed rejects a mismatched length" do
+  test "verify_size_prefixed rejects a truncated length" do
     assert {:error, {:buffer_too_small, _}, []} = VerifyFid.Doc.verify_size_prefixed(<<>>)
     {:ok, bin} = VerifyFid.Doc.encode_size_prefixed(%{value: 1})
     truncated = binary_part(bin, 0, byte_size(bin) - 2)
 
     assert {:error, {:size_prefix_mismatch, _, _}, []} =
              VerifyFid.Doc.verify_size_prefixed(truncated)
+  end
+
+  test "verify_size_prefixed ignores trailing bytes (stream framing)" do
+    # Size-prefixed framing exists so multiple buffers can share a
+    # stream, so bytes after the declared size are the next message,
+    # not corruption — verify must accept them, matching decode.
+    {:ok, bin} = VerifyFid.Doc.encode_size_prefixed(%{value: 42})
+
+    assert :ok = VerifyFid.Doc.verify_size_prefixed(bin <> <<0, 1, 2, 3>>)
+    assert {:ok, %{value: 42}} = VerifyFid.Doc.decode_size_prefixed(bin <> <<0, 1, 2, 3>>)
   end
 
   test "decode_size_prefixed rejects a truncated buffer" do

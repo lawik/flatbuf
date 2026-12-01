@@ -69,9 +69,21 @@ defmodule Flatbuf.Codegen.Enum do
       end
 
       @doc false
+      # `to_existing_atom` so untrusted JSON can't grow the atom table;
+      # every valid variant atom already exists in this module.
       def __from_json__(name) when is_binary(name) do
-        atom = String.to_atom(name)
-        if atom in all(), do: atom, else: raise("unknown #{enum.name} variant: " <> name)
+        atom =
+          try do
+            String.to_existing_atom(name)
+          rescue
+            ArgumentError -> nil
+          end
+
+        if atom != nil and atom in all() do
+          atom
+        else
+          raise("unknown #{enum.name} variant: " <> name)
+        end
       end
 
       def __from_json__(int) when is_integer(int) do
@@ -122,7 +134,12 @@ defmodule Flatbuf.Codegen.Enum do
       def value(atom) when is_atom(atom), do: atom_value(atom)
       def value(list) when is_list(list), do: Enum.reduce(list, 0, fn a, acc -> acc ||| atom_value(a) end)
 
-    #{atom_value_clauses}    defp atom_value(_), do: 0
+    #{atom_value_clauses}    # No silent 0 fallback: an unknown flag atom (a typo) would
+        # otherwise vanish from the encoded buffer. Fail loudly instead —
+        # the generated `encode/1` turns this into
+        # `{:error, {:invalid_input, _}}`.
+        defp atom_value(other),
+          do: raise(ArgumentError, "unknown #{enum.name} flag: \#{inspect(other)}")
 
       @doc \"Return the list of variants present in an integer.\"
       @spec from_value(integer()) :: t()
@@ -145,13 +162,25 @@ defmodule Flatbuf.Codegen.Enum do
       def __to_json__(int) when is_integer(int), do: __to_json__(from_value(int))
 
       @doc false
+      # `to_existing_atom` so untrusted JSON can't grow the atom table;
+      # every valid variant atom already exists in this module.
       def __from_json__(""), do: []
       def __from_json__(s) when is_binary(s) do
         s
         |> String.split(" ", trim: true)
         |> Enum.map(fn name ->
-          atom = String.to_atom(name)
-          if atom in all(), do: atom, else: raise("unknown #{enum.name} variant: " <> name)
+          atom =
+            try do
+              String.to_existing_atom(name)
+            rescue
+              ArgumentError -> nil
+            end
+
+          if atom != nil and atom in all() do
+            atom
+          else
+            raise("unknown #{enum.name} variant: " <> name)
+          end
         end)
       end
 

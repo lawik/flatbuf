@@ -20,6 +20,15 @@ defmodule Flatbuf do
   Returns the list of `{module_name, source_string}` artifacts the way
   `Flatbuf.Codegen.generate/2` does. Useful for scripts and tests; the
   Mix task is the supported workflow.
+
+  Options:
+
+    * `:wire_module` — name of the emitted wire helper module
+      (default `Flatbuf.Generated.Wire`).
+    * `:namespace` — root-namespace override (see `Flatbuf.Codegen`).
+    * `:niceties` — list of nicety atoms (`:behaviour`, `:jason`).
+    * `:include` — extra directories to search for `include` files.
+
   """
   alias Flatbuf.Codegen
   alias Flatbuf.Schema.Resolver
@@ -27,9 +36,16 @@ defmodule Flatbuf do
   @spec generate_from_path(Path.t(), keyword()) ::
           {:ok, [{module(), String.t()}]} | {:error, term()}
   def generate_from_path(path, opts \\ []) do
-    with {:ok, schema} <- Resolver.resolve_path(path) do
-      wire_module = Keyword.get(opts, :wire_module, Flatbuf.Generated.Wire)
-      {:ok, Codegen.generate(schema, wire_module: wire_module)}
+    resolve_opts = [include_paths: Keyword.get(opts, :include, [])]
+
+    with {:ok, schema} <- Resolver.resolve_path(path, resolve_opts) do
+      codegen_opts = [
+        wire_module: Keyword.get(opts, :wire_module, Flatbuf.Generated.Wire),
+        namespace: Keyword.get(opts, :namespace),
+        niceties: Keyword.get(opts, :niceties, [])
+      ]
+
+      {:ok, Codegen.generate(schema, codegen_opts)}
     end
   end
 end

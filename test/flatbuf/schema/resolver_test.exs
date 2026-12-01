@@ -511,6 +511,57 @@ defmodule Flatbuf.Schema.ResolverTest do
       assert {:ok, schema} = Resolver.resolve_path(main, include_paths: [lib])
       assert Map.has_key?(schema.types, "D")
     end
+
+    @tag :tmp_dir
+    test "a parse error in an included file is tagged with that file", %{tmp_dir: tmp} do
+      broken = Path.join(tmp, "broken.fbs")
+      File.write!(broken, "table B { x int; }\n")
+
+      main = Path.join(tmp, "main.fbs")
+      File.write!(main, ~S|include "broken.fbs";| <> "\ntable T { x:int; }\n")
+
+      assert {:error, {:in_file, file, _reason}} = Resolver.resolve_path(main)
+      assert String.ends_with?(file, "broken.fbs")
+    end
+
+    @tag :tmp_dir
+    test "a declaration error in an included file is tagged with that file", %{tmp_dir: tmp} do
+      dep = Path.join(tmp, "dep.fbs")
+      File.write!(dep, "struct S {}\n")
+
+      main = Path.join(tmp, "main.fbs")
+      File.write!(main, ~S|include "dep.fbs";| <> "\ntable T { x:int; }\n")
+
+      assert {:error, {:in_file, file, {:empty_struct, "S", _line}}} =
+               Resolver.resolve_path(main)
+
+      assert String.ends_with?(file, "dep.fbs")
+    end
+
+    @tag :tmp_dir
+    test "union underlying enum declared in an included file resolves", %{tmp_dir: tmp} do
+      common = Path.join(tmp, "common.fbs")
+
+      File.write!(common, """
+      namespace Common;
+      enum Disc : int32 { A = 1, B }
+      """)
+
+      main = Path.join(tmp, "main.fbs")
+
+      File.write!(main, """
+      include "common.fbs";
+      namespace Root;
+      table TA { x:int; }
+      table TB { y:int; }
+      union U : Common.Disc { TA, TB }
+      table Holder { u:U; }
+      root_type Holder;
+      """)
+
+      assert {:ok, schema} = Resolver.resolve_path(main)
+      assert %{underlying_type: :i32} = schema.types["Root.U"]
+    end
   end
 
   test "resolver errors carry the offending field's line number" do

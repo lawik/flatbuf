@@ -40,7 +40,8 @@
   "monster_extra.fbs" => :ok,
   "monster_test.fbs" => :ok,
   "more_defaults.fbs" => :ok,
-  "name_clash_test/invalid_test1.fbs" => {:error, {:duplicate_type, "A.X"}},
+  "name_clash_test/invalid_test1.fbs" =>
+    {:error, {:in_file, "name_clash_test/invalid_test1.fbs", {:duplicate_type, "A.X"}}},
   "name_clash_test/invalid_test2.fbs" => :ok,
   "name_clash_test/valid_test1.fbs" => :ok,
   "name_clash_test/valid_test2.fbs" => :ok,

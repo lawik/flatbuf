@@ -59,8 +59,8 @@ defmodule Flatbuf.Schema do
   @doc """
   Return the type record for a fully-qualified name, or `nil` if not found.
   """
-  @spec fetch(t(), String.t()) :: type_record() | nil
-  def fetch(%__MODULE__{types: types}, fqn), do: Map.get(types, fqn)
+  @spec get(t(), String.t()) :: type_record() | nil
+  def get(%__MODULE__{types: types}, fqn), do: Map.get(types, fqn)
 
   @doc """
   Return all tables in the schema, in stable order by FQN.

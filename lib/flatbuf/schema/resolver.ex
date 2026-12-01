@@ -39,6 +39,9 @@ defmodule Flatbuf.Schema.Resolver do
       included files. Mirrors flatc's `-I PATH` flag. The directory of
       the *including* file is always tried first; the search paths are
       tried in order if that fails.
+
+  Parse and declaration errors are tagged with the file they occurred
+  in: `{:error, {:in_file, path, reason}}`.
   """
   @spec resolve_path(Path.t(), keyword()) :: {:ok, Schema.t()} | {:error, term()}
   def resolve_path(path, opts \\ []) do
@@ -56,11 +59,23 @@ defmodule Flatbuf.Schema.Resolver do
       {:ok, seen, acc}
     else
       with {:ok, src} <- read_file(path),
-           {:ok, decls} <- Parser.parse(src) do
-        seen2 = Map.put(seen, path, true)
-        acc2 = acc ++ [{path, decls}]
-        load_includes(decls, path, include_paths, seen2, acc2)
+           {:ok, decls} <- parse_file(path, src),
+           seen2 = Map.put(seen, path, true),
+           # A file's includes load *before* its own decls, as in flatc
+           # — so an included enum is already declared when a
+           # `union U : TheEnum` in the including file is processed.
+           {:ok, seen3, acc3} <- load_includes(decls, path, include_paths, seen2, acc) do
+        {:ok, seen3, acc3 ++ [{path, decls}]}
       end
+    end
+  end
+
+  # Tag parse failures with the file they came from, so an error in an
+  # included file isn't blamed on the top-level schema.
+  defp parse_file(path, src) do
+    case Parser.parse(src) do
+      {:ok, decls} -> {:ok, decls}
+      {:error, reason} -> {:error, {:in_file, path, reason}}
     end
   end
 
@@ -118,15 +133,27 @@ defmodule Flatbuf.Schema.Resolver do
     schema = %Schema{source_files: Enum.map(files, &elem(&1, 0))}
 
     {schema, root} =
-      Enum.reduce(files, {schema, nil}, fn {_file, decls}, {sch, root} ->
+      Enum.reduce(files, {schema, nil}, fn {file, decls}, {sch, root} ->
         state = %{namespace: nil, schema: sch, root: root}
-        final = Enum.reduce(decls, state, &add_decl/2)
+        final = add_decls(decls, state, file)
         {final.schema, final.root}
       end)
 
     {:ok, finalize(schema, root)}
   catch
     {:resolve_error, reason} -> {:error, reason}
+    {:resolve_error_in, file, reason} -> {:error, {:in_file, file, reason}}
+  end
+
+  # Declaration-phase errors are tagged with the file whose decls were
+  # being processed; finalize-phase errors (cross-file by nature) stay
+  # untagged. The `:inline` pseudo-file used by `resolve_source/1` has
+  # no path to tag with.
+  defp add_decls(decls, state, file) do
+    Enum.reduce(decls, state, &add_decl/2)
+  catch
+    {:resolve_error, reason} when file != :inline ->
+      throw({:resolve_error_in, file, reason})
   end
 
   defp add_decl({:namespace, name, _line}, state),
@@ -420,7 +447,7 @@ defmodule Flatbuf.Schema.Resolver do
     order = topo_sort(Map.keys(graph), graph)
 
     Enum.reduce(order, schema, fn fqn, sch ->
-      case Schema.fetch(sch, fqn) do
+      case Schema.get(sch, fqn) do
         nil -> sch
         rec -> %{sch | types: Map.put(sch.types, fqn, compute_struct_layout(rec, sch))}
       end
@@ -598,7 +625,7 @@ defmodule Flatbuf.Schema.Resolver do
   end
 
   defp validate_default(%Field{type: {:enum, fqn}} = f, table, schema) do
-    enum = Schema.fetch(schema, fqn)
+    enum = Schema.get(schema, fqn)
 
     case f.default do
       :null ->
@@ -704,31 +731,38 @@ defmodule Flatbuf.Schema.Resolver do
   defp scalar_int_range(:u64), do: {0, 18_446_744_073_709_551_615}
 
   defp resolve_field_ref(%Field{type: type} = f, namespace, schema) do
-    %{f | type: resolve_type(type, namespace, schema)}
+    %{f | type: resolve_type(type, namespace, schema, f.line)}
   end
 
-  defp resolve_type({:scalar, _} = t, _ns, _schema), do: t
-  defp resolve_type(:string, _ns, _schema), do: :string
-  defp resolve_type({:vector, inner}, ns, schema), do: {:vector, resolve_type(inner, ns, schema)}
+  # 3-arity entry for callers with no field/line context (union variants);
+  # the 4-arity form threads the referencing field's source line so a
+  # bad type reference can point at it.
+  defp resolve_type(type, ns, schema), do: resolve_type(type, ns, schema, nil)
 
-  defp resolve_type({:array, inner, n}, ns, schema),
-    do: {:array, resolve_type(inner, ns, schema), n}
+  defp resolve_type({:scalar, _} = t, _ns, _schema, _line), do: t
+  defp resolve_type(:string, _ns, _schema, _line), do: :string
 
-  defp resolve_type({:name, name}, ns, schema) do
-    fqn = lookup_name(name, ns, schema)
+  defp resolve_type({:vector, inner}, ns, schema, line),
+    do: {:vector, resolve_type(inner, ns, schema, line)}
 
-    case Schema.fetch(schema, fqn) do
+  defp resolve_type({:array, inner, n}, ns, schema, line),
+    do: {:array, resolve_type(inner, ns, schema, line), n}
+
+  defp resolve_type({:name, name}, ns, schema, line) do
+    fqn = lookup_name(name, ns, schema, line)
+
+    case Schema.get(schema, fqn) do
       %Table{} -> {:table, fqn}
       %SchemaStruct{} -> {:struct, fqn}
       %SchemaEnum{} -> {:enum, fqn}
       %Union{} -> {:union, fqn}
-      nil -> throw({:resolve_error, {:unknown_type, name}})
+      nil -> throw({:resolve_error, {:unknown_type, name, line}})
     end
   end
 
-  defp resolve_type(other, _ns, _schema), do: other
+  defp resolve_type(other, _ns, _schema, _line), do: other
 
-  defp lookup_name(name, ns, schema) do
+  defp lookup_name(name, ns, schema, line) do
     found = Enum.find(enumerate_candidates(name, ns), &Map.has_key?(schema.types, &1))
 
     cond do
@@ -739,7 +773,7 @@ defmodule Flatbuf.Schema.Resolver do
         name
 
       true ->
-        throw({:resolve_error, {:unknown_type, name}})
+        throw({:resolve_error, {:unknown_type, name, line}})
     end
   end
 
@@ -938,13 +972,13 @@ defmodule Flatbuf.Schema.Resolver do
   end
 
   defp scalar_or_struct_size_align({:enum, fqn}, schema) do
-    %SchemaEnum{underlying_type: u} = Schema.fetch(schema, fqn)
+    %SchemaEnum{underlying_type: u} = Schema.get(schema, fqn)
     sz = Schema.scalar_size(u)
     {sz, sz}
   end
 
   defp scalar_or_struct_size_align({:struct, fqn}, schema) do
-    %SchemaStruct{size: size, align: align} = Schema.fetch(schema, fqn)
+    %SchemaStruct{size: size, align: align} = Schema.get(schema, fqn)
     {size, align}
   end
 

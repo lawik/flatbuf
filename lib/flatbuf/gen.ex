@@ -122,6 +122,44 @@ defmodule Flatbuf.Gen do
   end
 
   @doc """
+  Render a resolver/parser/lexer error term — the `reason` half of the
+  `{:error, {file, reason}}` returned by `plan/2` — as a friendly
+  one-line message.
+
+  The most common user mistakes (an unknown type, a missing include, an
+  unreadable file) get tailored text; anything else is inspected, with a
+  trailing source line surfaced when the tuple carries one.
+  """
+  @spec format_error(term()) :: String.t()
+  def format_error({:unknown_type, name, line}),
+    do: "unknown type #{inspect(name)}#{at_line(line)}"
+
+  def format_error({:include_not_found, rel, includer, searched}) do
+    "could not find included file #{inspect(rel)} (included from #{includer}); searched:\n" <>
+      Enum.map_join(searched, "\n", &("  " <> &1))
+  end
+
+  def format_error({:cannot_read, path, reason}),
+    do: "cannot read #{path}: #{:file.format_error(reason)}"
+
+  def format_error(reason) when is_tuple(reason) and tuple_size(reason) >= 2 do
+    list = Tuple.to_list(reason)
+    last = List.last(list)
+
+    if is_integer(last) and last > 0 and last < 100_000 do
+      front = list |> Enum.drop(-1) |> List.to_tuple()
+      "#{inspect(front)}#{at_line(last)}"
+    else
+      inspect(reason)
+    end
+  end
+
+  def format_error(reason), do: inspect(reason)
+
+  defp at_line(nil), do: ""
+  defp at_line(line) when is_integer(line), do: " (line #{line})"
+
+  @doc """
   Translate a module atom to its on-disk path under `out_dir`, mirroring
   Elixir's standard `Macro.underscore`-per-segment layout.
   """
@@ -140,8 +178,17 @@ defmodule Flatbuf.Gen do
   defp resolve_all(paths, include_paths) do
     Enum.reduce_while(paths, {:ok, []}, fn p, {:ok, acc} ->
       case Resolver.resolve_path(p, include_paths: include_paths) do
-        {:ok, schema} -> {:cont, {:ok, [schema | acc]}}
-        {:error, reason} -> {:halt, {:error, {p, reason}}}
+        {:ok, schema} ->
+          {:cont, {:ok, [schema | acc]}}
+
+        # The resolver tags errors with the file they occurred in;
+        # unwrap so consumers blame the failing include, not the
+        # top-level schema that pulled it in.
+        {:error, {:in_file, file, reason}} ->
+          {:halt, {:error, {file, reason}}}
+
+        {:error, reason} ->
+          {:halt, {:error, {p, reason}}}
       end
     end)
     |> case do

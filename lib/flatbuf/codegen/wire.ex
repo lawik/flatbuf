@@ -394,7 +394,7 @@ defmodule Flatbuf.Codegen.Wire do
 
     @doc """
     Verify a table header at `table_pos`. Returns
-    `{:ok, vt_size, inline_size}` so the caller can iterate slots.
+    `{:ok, vt_pos, vt_size, inline_size}` so the caller can iterate slots.
     """
     def verify_table_header(buf, table_pos) do
       with :ok <- verify_bounds(buf, table_pos, 4) do
@@ -752,26 +752,16 @@ defmodule Flatbuf.Codegen.Wire do
           entries
         ])
 
-      # Per the FlatBuffers spec, identical vtables are deduplicated.
-      # If we've already emitted a vtable with these bytes earlier in
-      # the buffer, reuse its addr — the table's soffset becomes
-      # (existing_vt_addr - s_addr), which is positive because the
-      # existing vtable was pushed before, i.e. has a smaller addr…
-      # wait, that's backwards: a previously-pushed vtable has *higher*
-      # addr (size grew since). So actually the previously-pushed
-      # vtable has addr > s_addr (it was pushed later in our build
-      # order). Hmm no — earlier pushes have *smaller* addrs in our
-      # convention (addr = size *after* push). A previously-emitted
-      # vtable has addr ≤ s_addr - 4 (since we just pushed at least
-      # the soffset). soffset is signed: it's `table_pos - vt_pos`
-      # in the final buffer, which is `(final_size - s_addr) -
-      # (final_size - existing_v_addr) = existing_v_addr - s_addr`.
-      # Since existing_v_addr was pushed earlier, it's *smaller* than
-      # s_addr → soffset is negative. The reader does
-      # `vt_pos = table_pos - soffset`, so a negative soffset means
-      # the vtable is *forward* of the table in the final buffer,
-      # which lines up with: earlier-pushed vtable is at a higher
-      # final position.
+      # Per the FlatBuffers spec, identical vtables are deduplicated:
+      # if a vtable with these exact bytes was emitted earlier, the
+      # new table points at it instead of pushing a copy. The table's
+      # signed soffset is `table_pos - vt_pos` in the final buffer;
+      # with `pos = final_size - addr` that reduces to
+      # `v_addr - s_addr`. A fresh vtable is pushed right after the
+      # soffset (higher addr), giving a positive soffset; a reused
+      # vtable was pushed earlier (lower addr, i.e. later in the
+      # final buffer), giving a negative one. Readers compute
+      # `vt_pos = table_pos - soffset`, which handles both signs.
       case Map.fetch(b.vtables, vt_bin) do
         {:ok, existing_v_addr} ->
           # Reuse: only push the soffset_t.

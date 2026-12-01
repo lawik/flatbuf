@@ -46,6 +46,49 @@ defmodule Flatbuf.GenTest do
     end
   end
 
+  test "plan blames an error on the included file it occurred in", ctx do
+    broken = Path.join(ctx.tmp, "broken.fbs")
+    File.write!(broken, "table B { x int; }\n")
+
+    main = Path.join(ctx.tmp, "main.fbs")
+    File.write!(main, ~S|include "broken.fbs";| <> "\ntable T { x:int; }\n")
+
+    assert {:error, {file, _reason}} =
+             Gen.plan([main], out: ctx.out_dir, wire_module: "GenTest.Tiny.Wire")
+
+    assert String.ends_with?(file, "broken.fbs")
+  end
+
+  test "generate_from_path forwards :namespace and :niceties", ctx do
+    {:ok, artifacts} =
+      Flatbuf.generate_from_path(ctx.schema_path,
+        namespace: "Override.Ns",
+        niceties: [:behaviour]
+      )
+
+    modules = Enum.map(artifacts, &elem(&1, 0))
+    # :namespace re-roots the generated module names...
+    assert Override.Ns.Doc in modules
+    refute GenTest.Tiny.Doc in modules
+
+    # ...and :niceties reaches the codegen (the behaviour attribute is
+    # emitted into the Doc table's source).
+    {_mod, doc_src} = Enum.find(artifacts, fn {m, _} -> m == Override.Ns.Doc end)
+    assert doc_src =~ "@behaviour Flatbuf.Table"
+  end
+
+  test "format_error renders an unknown type with its source line", ctx do
+    bad = Path.join(ctx.tmp, "bad.fbs")
+    File.write!(bad, "table T {\n  x: Nope;\n}\n")
+
+    assert {:error, {_path, {:unknown_type, "Nope", 2} = reason}} =
+             Gen.plan([bad], out: ctx.out_dir, wire_module: "GenTest.Tiny.Wire")
+
+    msg = Gen.format_error(reason)
+    assert msg =~ ~s(unknown type "Nope")
+    assert msg =~ "line 2"
+  end
+
   test "flatbuf.gen writes artifacts; flatbuf.gen.check exits clean when unchanged", ctx do
     Mix.Task.rerun("flatbuf.gen", [
       ctx.schema_path,

@@ -129,7 +129,7 @@ defmodule Flatbuf.Codegen.Struct do
     do: "Wire.read_#{kind}(buf, #{pos_expr})"
 
   defp decode_at_expr({:enum, fqn}, pos_expr, schema, ns) do
-    %SchemaEnum{underlying_type: u} = Schema.fetch(schema, fqn)
+    %SchemaEnum{underlying_type: u} = Schema.get(schema, fqn)
     "#{fqn_to_module(fqn, ns)}.from_value(Wire.read_#{u}(buf, #{pos_expr}))"
   end
 
@@ -146,13 +146,13 @@ defmodule Flatbuf.Codegen.Struct do
     do: {Schema.scalar_size(kind), Schema.scalar_size(kind)}
 
   defp scalar_or_struct_size_align({:enum, fqn}, schema) do
-    %SchemaEnum{underlying_type: u} = Schema.fetch(schema, fqn)
+    %SchemaEnum{underlying_type: u} = Schema.get(schema, fqn)
     sz = Schema.scalar_size(u)
     {sz, sz}
   end
 
   defp scalar_or_struct_size_align({:struct, fqn}, schema) do
-    %SchemaStruct{size: size, align: align} = Schema.fetch(schema, fqn)
+    %SchemaStruct{size: size, align: align} = Schema.get(schema, fqn)
     {size, align}
   end
 
@@ -221,7 +221,7 @@ defmodule Flatbuf.Codegen.Struct do
         "(#{checked(val, kind, f.name)})::#{scalar_bin_spec(kind)}"
 
       {:enum, fqn} ->
-        %SchemaEnum{underlying_type: u} = Schema.fetch(schema, fqn)
+        %SchemaEnum{underlying_type: u} = Schema.get(schema, fqn)
         spec = scalar_bin_spec(u)
         "(#{checked("#{fqn_to_module(fqn, ns)}.value(#{val})", check_kind(u), f.name)})::#{spec}"
 
@@ -270,7 +270,7 @@ defmodule Flatbuf.Codegen.Struct do
   defp inner_default({:struct, _}, _), do: %{}
 
   defp first_enum_atom(fqn, schema) do
-    %SchemaEnum{variants: [{atom, _} | _]} = Schema.fetch(schema, fqn)
+    %SchemaEnum{variants: [{atom, _} | _]} = Schema.get(schema, fqn)
     atom
   end
 
@@ -281,7 +281,7 @@ defmodule Flatbuf.Codegen.Struct do
     do: "<<(#{checked(var, kind, field_name)})::#{scalar_bin_spec(kind)}>>"
 
   defp array_elem_bin({:enum, fqn}, var, schema, field_name, ns) do
-    %SchemaEnum{underlying_type: u} = Schema.fetch(schema, fqn)
+    %SchemaEnum{underlying_type: u} = Schema.get(schema, fqn)
 
     "<<(#{checked("#{fqn_to_module(fqn, ns)}.value(#{var})", check_kind(u), field_name)})::#{scalar_bin_spec(u)}>>"
   end

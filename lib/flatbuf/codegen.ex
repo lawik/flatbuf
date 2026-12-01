@@ -32,7 +32,7 @@ defmodule Flatbuf.Codegen do
       root, with the schema type's short name appended. The original
       namespace in the `.fbs` file is ignored.
     * `:niceties` (optional, default `[]`) — list of atoms enabling
-      opt-in protocols/behaviours on generated *root* tables:
+      opt-in protocols/behaviours on every generated table:
         * `:behaviour` — `@behaviour Flatbuf.Table`.
         * `:jason` — `@derive Jason.Encoder` on the table struct.
   """

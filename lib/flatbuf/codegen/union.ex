@@ -174,7 +174,7 @@ defmodule Flatbuf.Codegen.Union do
             "#{fqn_to_module(fqn, ns)}.build(b, value)"
 
           {:struct, fqn} ->
-            %SchemaStruct{align: al} = Schema.fetch(schema, fqn)
+            %SchemaStruct{align: al} = Schema.get(schema, fqn)
             "Wire.create_struct(b, #{fqn_to_module(fqn, ns)}.encode(value), #{al})"
 
           :string ->

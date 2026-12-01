@@ -63,7 +63,7 @@ defmodule Mix.Tasks.Flatbuf.Gen.Check do
         end
 
       {:error, {path, reason}} ->
-        Mix.raise("flatbuf.gen.check: #{path}: #{inspect(reason)}")
+        Mix.raise("flatbuf.gen.check: #{Path.relative_to_cwd(path)}: #{Gen.format_error(reason)}")
     end
   end
 

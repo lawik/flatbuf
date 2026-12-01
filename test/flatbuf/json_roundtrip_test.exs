@@ -86,6 +86,36 @@ defmodule Flatbuf.JsonRoundtripTest do
     assert parsed["primary_type"] == "NONE"
   end
 
+  test "from_json fills omitted keys with schema defaults (flatc omits defaulted fields)" do
+    {:ok, hero} = Json.Hero.from_json(~s({"name":"Ada"}))
+
+    assert hero.hp == 100
+    assert hero.color == :Blue
+    assert hero.inventory == []
+    assert hero.pos == nil
+
+    # The result must encode: a nil where a scalar default belongs
+    # used to fail scalar validation on the encode path.
+    assert {:ok, _bin} = Json.Hero.encode(hero)
+  end
+
+  test "from_json treats an explicit null like a missing key" do
+    {:ok, hero} = Json.Hero.from_json(~s({"name":"Ada","hp":null}))
+    assert hero.hp == 100
+  end
+
+  test "from_json rejects unknown enum variants without creating atoms" do
+    unknown = "NoSuchVariant#{System.unique_integer([:positive])}"
+
+    assert_raise RuntimeError, ~r/unknown Json.Color variant/, fn ->
+      Json.Color.__from_json__(unknown)
+    end
+
+    # `to_existing_atom` raising proves the rejected name was never
+    # interned — untrusted JSON can't grow the atom table.
+    assert_raise ArgumentError, fn -> String.to_existing_atom(unknown) end
+  end
+
   test "wire and JSON paths agree on the same value" do
     value = %{
       name: "Bob",

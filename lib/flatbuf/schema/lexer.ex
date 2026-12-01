@@ -269,7 +269,8 @@ defmodule Flatbuf.Schema.Lexer do
   defp read_ident(rest, acc),
     do: {acc |> Enum.reverse() |> IO.iodata_to_binary(), rest}
 
-  # Number parsing: integer or float; supports 0x/0b/0o prefixes for int
+  # Number parsing: integer or float; supports 0x/0b prefixes for int
+  # (no 0o — flatc has no octal literals either)
   defp read_number(<<"0x", rest::binary>>) do
     {hex, rest2} = take_hex(rest, [])
 

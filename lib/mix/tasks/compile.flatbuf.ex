@@ -163,10 +163,17 @@ defmodule Mix.Tasks.Compile.Flatbuf do
         {status, []}
 
       {:error, {path, reason}} ->
+        message = "flatbuf: #{Gen.format_error(reason)}"
+
+        # Mix only inspects returned diagnostics for status — each
+        # compiler prints its own errors. Without this, a bad schema
+        # fails `mix compile` with no output at all.
+        Mix.shell().error("#{Path.relative_to_cwd(path)}: #{message}")
+
         diag = %Mix.Task.Compiler.Diagnostic{
-          file: path,
+          file: Path.absname(path),
           severity: :error,
-          message: "flatbuf: #{inspect(reason)}",
+          message: message,
           position: 0,
           compiler_name: "flatbuf"
         }

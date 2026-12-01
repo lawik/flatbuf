@@ -171,12 +171,19 @@ defmodule Mix.Tasks.Compile.FlatbufTest do
     bad = Path.join(Path.dirname(ctx.schema_a), "bad.fbs")
     File.write!(bad, "this is not a schema {{")
 
-    assert {:error, [diag]} =
-             Mix.Tasks.Compile.Flatbuf.do_compile([bad], plan_opts(ctx.out_dir), ctx.manifest)
+    # Mix does not print returned diagnostics — the compiler must
+    # print its own error, or `mix compile` fails with no output.
+    {result, stderr} =
+      ExUnit.CaptureIO.with_io(:stderr, fn ->
+        Mix.Tasks.Compile.Flatbuf.do_compile([bad], plan_opts(ctx.out_dir), ctx.manifest)
+      end)
 
+    assert {:error, [diag]} = result
     assert diag.file == bad
     assert diag.severity == :error
     assert diag.compiler_name == "flatbuf"
+    assert stderr =~ "flatbuf:"
+    assert stderr =~ "bad.fbs"
     refute File.exists?(Path.join([ctx.out_dir, "compile_flatbuf_test"]))
   end
 

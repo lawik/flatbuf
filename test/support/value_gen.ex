@@ -89,7 +89,7 @@ defmodule Flatbuf.Test.ValueGen do
       max_vector: Keyword.get(opts, :max_vector, 4)
     }
 
-    %Table{} = t = Schema.fetch(schema, fqn)
+    %Table{} = t = Schema.get(schema, fqn)
     table_gen(schema, t, opts)
   end
 
@@ -134,7 +134,7 @@ defmodule Flatbuf.Test.ValueGen do
   defp type_gen(_schema, :string, _opts), do: string_gen()
 
   defp type_gen(schema, {:enum, fqn}, _opts) do
-    case Schema.fetch(schema, fqn) do
+    case Schema.get(schema, fqn) do
       %SchemaEnum{bit_flags?: true, variants: vs} ->
         # Duplicates are fine: the encoder ORs them away, and
         # `expected/3` models the decode as the decomposition of the
@@ -165,7 +165,7 @@ defmodule Flatbuf.Test.ValueGen do
     do: list_of(type_gen(schema, inner, opts), length: n)
 
   defp type_gen(schema, {:struct, fqn}, opts) do
-    %SchemaStruct{fields: fields} = Schema.fetch(schema, fqn)
+    %SchemaStruct{fields: fields} = Schema.get(schema, fqn)
     # Struct fields are always generated: an absent enum or sub-struct
     # member would crash the struct encoder, and IEEE specials can't be
     # written through the raw binary float segments structs use.
@@ -177,12 +177,12 @@ defmodule Flatbuf.Test.ValueGen do
   end
 
   defp type_gen(schema, {:table, fqn}, opts),
-    do: table_gen(schema, Schema.fetch(schema, fqn), opts)
+    do: table_gen(schema, Schema.get(schema, fqn), opts)
 
   defp type_gen(schema, {:union, fqn}, opts), do: union_gen(schema, fqn, opts)
 
   defp union_gen(schema, fqn, opts) do
-    %Union{variants: vs} = Schema.fetch(schema, fqn)
+    %Union{variants: vs} = Schema.get(schema, fqn)
 
     one_of(
       for {name, vtype, _disc} <- vs do
@@ -244,7 +244,7 @@ defmodule Flatbuf.Test.ValueGen do
   at `fqn`, given an input map produced by `root_gen/3`.
   """
   def expected(%Schema{} = schema, fqn, value) when is_binary(fqn) do
-    expected_table(schema, Schema.fetch(schema, fqn), value)
+    expected_table(schema, Schema.get(schema, fqn), value)
   end
 
   defp expected_table(schema, %Table{} = t, value) do
@@ -273,7 +273,7 @@ defmodule Flatbuf.Test.ValueGen do
   end
 
   defp expected_field(schema, %Field{type: {:enum, fqn}} = f, input) do
-    enum = Schema.fetch(schema, fqn)
+    enum = Schema.get(schema, fqn)
 
     case {input, enum} do
       {i, _} when i in [@absent, nil] -> decoded_default(schema, f)
@@ -299,7 +299,7 @@ defmodule Flatbuf.Test.ValueGen do
   defp expected_field(schema, %Field{type: {:table, fqn}}, input) do
     case input do
       i when i in [@absent, nil] -> nil
-      v -> expected_table(schema, Schema.fetch(schema, fqn), v)
+      v -> expected_table(schema, Schema.get(schema, fqn), v)
     end
   end
 
@@ -325,15 +325,15 @@ defmodule Flatbuf.Test.ValueGen do
   defp expected_elem(schema, {:struct, fqn}, v), do: expected_struct(schema, fqn, v)
 
   defp expected_elem(schema, {:table, fqn}, v),
-    do: expected_table(schema, Schema.fetch(schema, fqn), v)
+    do: expected_table(schema, Schema.get(schema, fqn), v)
 
   defp expected_union(schema, fqn, {name, value}) do
-    %Union{variants: vs} = Schema.fetch(schema, fqn)
+    %Union{variants: vs} = Schema.get(schema, fqn)
     {^name, vtype, _disc} = Enum.find(vs, fn {n, _, _} -> n == name end)
 
     expected_value =
       case vtype do
-        {:table, tfqn} -> expected_table(schema, Schema.fetch(schema, tfqn), value)
+        {:table, tfqn} -> expected_table(schema, Schema.get(schema, tfqn), value)
         {:struct, sfqn} -> expected_struct(schema, sfqn, value)
         :string -> value
       end
@@ -342,7 +342,7 @@ defmodule Flatbuf.Test.ValueGen do
   end
 
   defp expected_struct(schema, fqn, value) do
-    %SchemaStruct{fields: fields, name: name} = Schema.fetch(schema, fqn)
+    %SchemaStruct{fields: fields, name: name} = Schema.get(schema, fqn)
 
     decoded =
       Map.new(fields, fn f ->
@@ -375,7 +375,7 @@ defmodule Flatbuf.Test.ValueGen do
   defp array_elem_default(_schema, {:scalar, kind}), do: Schema.scalar_default(kind)
 
   defp array_elem_default(schema, {:enum, fqn}) do
-    %SchemaEnum{variants: [{first, _} | _]} = Schema.fetch(schema, fqn)
+    %SchemaEnum{variants: [{first, _} | _]} = Schema.get(schema, fqn)
     first
   end
 
@@ -404,14 +404,14 @@ defmodule Flatbuf.Test.ValueGen do
   end
 
   defp default_enum_value(schema, fqn) do
-    case Schema.fetch(schema, fqn) do
+    case Schema.get(schema, fqn) do
       %SchemaEnum{bit_flags?: true} -> []
       %SchemaEnum{variants: [{first, _} | _]} -> first
     end
   end
 
   defp explicit_enum_default(schema, fqn, name) do
-    %SchemaEnum{variants: vs, bit_flags?: bit_flags?} = Schema.fetch(schema, fqn)
+    %SchemaEnum{variants: vs, bit_flags?: bit_flags?} = Schema.get(schema, fqn)
     {atom, _} = Enum.find(vs, fn {n, _} -> Atom.to_string(n) == name end)
     if bit_flags?, do: [atom], else: atom
   end
