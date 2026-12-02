@@ -365,7 +365,7 @@ defmodule Flatbuf.UnionUnderlyingTypeTest do
       assert [{pos, len}] = :binary.matches(bin, old),
              "expected exactly one occurrence of #{inspect(old)} in the buffer"
 
-      <<pre::binary-size(pos), _::binary-size(len), post::binary>> = bin
+      <<pre::binary-size(^pos), _::binary-size(^len), post::binary>> = bin
       pre <> new <> post
     end
   else

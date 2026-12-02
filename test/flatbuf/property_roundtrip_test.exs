@@ -67,10 +67,12 @@ defmodule Flatbuf.PropertyRoundtripTest do
 
   # Modest run counts keep the file fast inside the full suite; bump
   # locally when hunting for something.
-  @decode_runs 75
-  @verify_runs 40
-  @flatc_read_runs 12
-  @flatc_encode_runs 8
+  # `FLATBUF_PROPERTY_SCALE=20 mix test` multiplies every run count.
+  @scale String.to_integer(System.get_env("FLATBUF_PROPERTY_SCALE", "1"))
+  @decode_runs 75 * @scale
+  @verify_runs 40 * @scale
+  @flatc_read_runs 12 * @scale
+  @flatc_encode_runs 8 * @scale
 
   @sink_schema PropSchemas.sink()
   @union_schema PropSchemas.unions()

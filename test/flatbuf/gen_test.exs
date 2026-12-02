@@ -234,7 +234,50 @@ defmodule Flatbuf.GenTest do
       assert [{_path, source}] = Map.to_list(generated(ctx.out_dir))
       assert source =~ "def decode_doc("
       refute source =~ "def decode_leaf("
-      assert source =~ "defp leaf__decode_at("
+      assert source =~ "defp table__decode_at(@tag_leaf, "
+    end
+
+    test "flatbuf.gen --single-module --exclude leaves a table out", ctx do
+      args = [
+        ctx.rich,
+        "--out",
+        ctx.out_dir,
+        "--single-module",
+        "GenTest.Rich.Fb",
+        "--root",
+        "Leaf",
+        "--exclude",
+        "Doc"
+      ]
+
+      Mix.Task.rerun("flatbuf.gen", args)
+
+      assert [{_path, source}] = Map.to_list(generated(ctx.out_dir))
+      assert source =~ "def decode_leaf("
+      refute source =~ "decode_doc"
+      refute source =~ "doc_t"
+
+      Mix.Task.rerun("flatbuf.gen.check", args)
+    end
+
+    test "an unknown --exclude is a Mix error naming it", ctx do
+      assert_raise Mix.Error, ~r/exclude "Nope" does not name a table/, fn ->
+        Mix.Task.rerun("flatbuf.gen", [
+          ctx.rich,
+          "--out",
+          ctx.out_dir,
+          "--single-module",
+          "GenTest.Rich.Fb",
+          "--exclude",
+          "Nope"
+        ])
+      end
+    end
+
+    test "--exclude without --single-module is a Mix error", ctx do
+      assert_raise Mix.Error, ~r/exclude only applies to single-module output/, fn ->
+        Mix.Task.rerun("flatbuf.gen", [ctx.rich, "--out", ctx.out_dir, "--exclude", "Doc"])
+      end
     end
 
     test "an unknown --root is a Mix error naming it", ctx do

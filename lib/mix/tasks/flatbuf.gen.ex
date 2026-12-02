@@ -9,7 +9,8 @@ defmodule Mix.Tasks.Flatbuf.Gen do
                                  [--niceties PROTO,PROTO ...]
                                  [--no-json] [--no-verify] [--no-accessors]
                                  [--no-moduledoc]
-                                 [--single-module NAME [--root TABLE ...]]
+                                 [--single-module NAME [--root TABLE ...]
+                                                       [--exclude TABLE ...]]
                                  [--force]
 
   Each schema is parsed and resolved, then turned into a set of `.ex` files
@@ -92,8 +93,12 @@ defmodule Mix.Tasks.Flatbuf.Gen do
 
       Union values stay `{:Variant, value}` tuples; defaults, unknown
       enum values and unknown union variants behave exactly as in the
-      multi-module output (it is the same code, rewritten). There are
-      no position-level accessors in this mode.
+      multi-module output, and both write the same bytes. There are no
+      position-level accessors in this mode.
+
+      The module only contains what the schemas use — no helper or
+      clause for a scalar kind, hash or feature that never occurs — so
+      it compiles without warnings and passes dialyzer as is.
 
       `--no-json`, `--no-verify` and `--no-moduledoc` apply;
       `--wire-module`, `--namespace` and `--no-accessors` are ignored
@@ -104,6 +109,20 @@ defmodule Mix.Tasks.Flatbuf.Gen do
       (short or fully qualified name) get public entry points, and
       everything they cannot reach is left out entirely. Repeatable.
       Default: every table is a root.
+    * `--exclude TABLE` — with `--single-module`, leave the named table
+      (short or fully qualified name) out, together with everything
+      only it reaches. Repeatable. Meant for vendored schemas: a union
+      member you never handle can go without editing the `.fbs` file.
+
+          mix flatbuf.gen ... --single-module Arrow.Ipc.Flatbuf \\
+            --root Message --exclude Tensor --exclude SparseTensor
+
+      A union value of an excluded table decodes to
+      `{:error, {:excluded_union_member, :Tensor}}`, is the same error
+      from `encode_<type>/1` (the `build_<type>/2` functions throw the
+      tuple), and fails `verify_<type>/2` with that reason. A table
+      that a remaining table's field refers to directly cannot be
+      excluded; the task says which field.
 
   ## Nicety dependency caveats
 

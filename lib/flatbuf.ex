@@ -35,6 +35,7 @@ defmodule Flatbuf do
       single-module, map-based output.
     * `:roots` — with `:single_module`, the tables to expose as entry
       points.
+    * `:exclude` — with `:single_module`, the tables to leave out.
 
   Returns `{:error, reason}` for resolver errors and for option /
   naming problems (`t:Flatbuf.Codegen.error/0`).

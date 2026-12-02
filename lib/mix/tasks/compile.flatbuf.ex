@@ -58,6 +58,8 @@ defmodule Mix.Tasks.Compile.Flatbuf do
       "Single-module output" section of `mix help flatbuf.gen`.
     * `:roots` — with `:single_module`, the list of table names to
       expose as entry points (default: every table).
+    * `:exclude` — with `:single_module`, the list of table names to
+      leave out along with everything only they reach (`--exclude`).
 
   ## Nicety dependency caveats
 

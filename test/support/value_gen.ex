@@ -30,12 +30,12 @@ defmodule Flatbuf.Test.ValueGen do
 
   Float policy: `:nan`, `:infinity`, and `:neg_infinity` (this
   library's atoms for the IEEE 754 specials) are generated at low
-  frequency for *table* float fields — they decode back to the same
+  frequency for float fields — they decode back to the same
   atoms, so equality is well-defined without any NaN /= NaN caveat.
-  They are never generated inside structs: struct codegen writes raw
-  `::little-float-N` binary segments, which cannot represent the
-  specials. The `specials: false` option turns them off entirely for
-  oracle directions where flatc's JSON layer is in the loop.
+  That includes float fields of structs (which once could decode a
+  special but not encode it again). The `specials: false` option turns
+  them off entirely for oracle directions where flatc's JSON layer is
+  in the loop.
   """
 
   alias Flatbuf.Codegen.Naming
@@ -180,9 +180,7 @@ defmodule Flatbuf.Test.ValueGen do
   defp type_gen(schema, {:struct, fqn}, opts) do
     %SchemaStruct{fields: fields} = Schema.get(schema, fqn)
     # Struct fields are always generated: an absent enum or sub-struct
-    # member would crash the struct encoder, and IEEE specials can't be
-    # written through the raw binary float segments structs use.
-    opts = %{opts | specials: false}
+    # member would crash the struct encoder.
 
     fields
     |> Map.new(fn f -> {f.name, type_gen(schema, f.type, opts)} end)

@@ -206,7 +206,7 @@ defmodule Flatbuf.DeprecatedFieldTest do
       assert voff != 0
 
       field_pos = pos + voff
-      <<pre::binary-size(field_pos), _::32, post::binary>> = bin
+      <<pre::binary-size(^field_pos), _::32, post::binary>> = bin
       corrupt = pre <> <<0xFFFFFFFF::little-32>> <> post
 
       assert {:error, _, _} = DepGone.T.verify(corrupt)

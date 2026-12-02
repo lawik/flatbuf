@@ -44,28 +44,41 @@ defmodule Flatbuf.Codegen.Table do
     json? = Keyword.get(opts, :json, true)
     verify? = Keyword.get(opts, :verify, true)
     accessors? = Keyword.get(opts, :accessors, true)
+    # The compact flavor backs the single-module output (see
+    # `Flatbuf.Codegen.CompactWire`): field readers are inlined into
+    # `decode_at/4`, vectors are read and written whole, and scalar
+    # helpers are per kind. It writes the same bytes.
+    compact? = Keyword.get(opts, :compact, false)
 
     defstruct_fields = build_defstruct(t, schema)
     type_spec = build_type_spec(t, schema, ns)
-    decode_at_body = build_decode_at(t, schema)
-    accessor_funs = build_accessors(t, schema, ns, accessors?)
-    build_body = build_encode_build(t, schema, ns)
-    encode_funs = build_encode_top(schema.file_identifier, verify?)
+
+    decode_at_fun =
+      if compact?,
+        do: build_compact_decode_at(t, schema, ns),
+        else: build_decode_at_fun(t, schema)
+
+    accessor_funs = if compact?, do: "", else: build_accessors(t, schema, ns, accessors?)
+    build_body = build_encode_build(t, schema, ns, compact?)
+
+    encode_funs =
+      build_encode_top(
+        schema.file_identifier,
+        verify?,
+        Keyword.get(opts, :exclude, []) != [],
+        compact?
+      )
+
+    decode_at_wrapper = if compact?, do: "", else: build_decode_at_wrapper()
+
     json_top = if json?, do: build_json_top(), else: ""
-    json_maps = if json?, do: build_json_maps(t, schema, ns), else: ""
-    verify_funs = if verify?, do: build_verify_funs(t, schema, ns), else: ""
-    required_check = build_required_check(t)
+    json_maps = if json?, do: build_json_maps(t, schema, ns, compact?), else: ""
+    verify_funs = if verify?, do: build_verify_funs(t, schema, ns, compact?), else: ""
+    required_check = build_required_check(t, compact?)
     file_id_funs = build_file_identifier_funs(schema.file_identifier)
     file_ext_funs = build_file_extension_funs(schema.file_extension)
     behaviour_decl = build_behaviour_decl(niceties)
     derives = build_derive_attrs(niceties)
-
-    # An empty table has nothing to read in decode_at; underscore the
-    # params to avoid the "variable is unused" warning the compiler
-    # would otherwise emit on the generated source.
-    has_fields? = t.fields != []
-    buf_param = if has_fields?, do: "buf", else: "_buf"
-    pos_param = if has_fields?, do: "pos", else: "_pos"
 
     source = """
     defmodule #{module_name} do
@@ -75,7 +88,21 @@ defmodule Flatbuf.Codegen.Table do
     #{behaviour_decl}#{file_id_funs}#{file_ext_funs}
     #{derives}  defstruct #{defstruct_fields}
       @type t :: #{type_spec}
-    #{encode_funs}#{json_top}
+    #{encode_funs}#{json_top}#{decode_at_wrapper}
+    #{decode_at_fun}
+      @doc "Build this table inside an existing builder. Returns `{builder, addr}`."
+      def build(builder, value) when is_map(value) do
+    #{required_check}#{build_body}  end
+    #{if compact?, do: compact_build_vec(), else: ""}#{json_maps}#{verify_funs}
+    #{accessor_funs}end
+    """
+
+    {module_atom, source}
+  end
+
+  defp build_decode_at_wrapper() do
+    """
+
       @doc \"\"\"
       Decode a table at absolute position `pos` within `buf`.
 
@@ -86,28 +113,221 @@ defmodule Flatbuf.Codegen.Table do
       def decode_at(buf, pos, opts \\\\ []) when is_list(opts) do
         Wire.with_limits(buf, opts, &decode_at(buf, pos, &1, &2))
       end
+    """
+  end
 
+  defp build_decode_at_fun(t, schema) do
+    # An empty table has nothing to read in decode_at; underscore the
+    # params to avoid the "variable is unused" warning the compiler
+    # would otherwise emit on the generated source.
+    has_fields? = t.fields != []
+    buf_param = if has_fields?, do: "buf", else: "_buf"
+    pos_param = if has_fields?, do: "pos", else: "_pos"
+
+    """
       @doc false
       def decode_at(#{buf_param}, #{pos_param}, depth, budget) do
         Wire.charge_table(depth, budget)
 
         %__MODULE__{
-    #{decode_at_body}    }
+    #{build_decode_at(t, schema)}    }
       end
-
-      @doc "Build this table inside an existing builder. Returns `{builder, addr}`."
-      def build(builder, value) when is_map(value) do
-    #{required_check}#{build_body}  end
-    #{json_maps}#{verify_funs}
-    #{accessor_funs}end
     """
-
-    {module_atom, source}
   end
 
-  defp build_json_maps(t, schema, ns) do
+  # Compact flavor: the vtable is located once per table and every
+  # field is read inline, in declaration order (the order the regular
+  # output calls its per-field readers in, so both outputs fail on the
+  # same field of a malformed buffer). The visit budget is an integer
+  # threaded through: `decode_at/4` returns `{value, budget_left}`.
+  # `decode_vec/6` reads a vector of this table without a closure per
+  # vector field.
+  defp build_compact_decode_at(t, schema, ns) do
+    has_fields? = t.fields != []
+
+    prelude =
+      if has_fields? do
+        depth =
+          if Enum.any?(t.fields, &field_uses_depth?(&1.type)),
+            do: "    depth = depth - 1\n",
+            else: ""
+
+        "    vt = pos - Wire.read_i32(buf, pos)\n    vs = Wire.read_u16(buf, vt)\n" <> depth
+      else
+        ""
+      end
+
+    indexed = Enum.with_index(t.fields)
+
+    reads =
+      Enum.map_join(indexed, "", fn {f, i} ->
+        body = String.trim_trailing(compact_field_decode(f, schema, ns))
+
+        if limited_field?(f.type),
+          do: "    {v#{i}, budget} =\n#{body}\n\n",
+          else: "    v#{i} =\n#{body}\n\n"
+      end)
+
+    fields = Enum.map_join(indexed, ", ", fn {f, i} -> "#{f.name}: v#{i}" end)
+
+    """
+      @doc false
+      def decode_at(#{if has_fields?, do: "buf, pos", else: "_buf, _pos"}, depth, budget) do
+        budget = Wire.charge_table(depth, budget)
+    #{prelude}
+    #{reads}    {%__MODULE__{#{fields}}, budget}
+      end
+
+      @doc false
+      # Decode `count` tables whose uoffsets start at `pos`.
+      def decode_vec(_buf, _pos, 0, _depth, budget, acc), do: {:lists.reverse(acc), budget}
+
+      def decode_vec(buf, pos, count, depth, budget, acc) do
+        {value, budget} = decode_at(buf, Wire.follow_uoffset(buf, pos), depth, budget)
+        decode_vec(buf, pos + 4, count - 1, depth, budget, [value | acc])
+      end
+    """
+  end
+
+  # One field's read for the compact `decode_at/4`: an expression
+  # yielding the value — or `{value, budget}` for the fields that can
+  # visit further tables or iterate a vector.
+  defp compact_field_decode(f, schema, ns) do
+    slot = "Wire.vt_slot(buf, vt, vs, #{f.vtable_slot})"
+
+    case f.type do
+      {:table, fqn} ->
+        """
+              case #{slot} do
+                0 -> {nil, budget}
+                o -> #{fqn_to_module(fqn, ns)}.decode_at(buf, Wire.follow_uoffset(buf, pos + o), depth, budget)
+              end
+        """
+
+      {:union, fqn} ->
+        {u, _sz} = union_disc_info(fqn, schema)
+
+        """
+              case Wire.vt_slot(buf, vt, vs, #{f.vtable_slot - 2}) do
+                0 -> {nil, budget}
+                type_o ->
+                  case #{slot} do
+                    0 -> {nil, budget}
+                    value_o ->
+                      #{fqn_to_module(fqn, ns)}.decode_variant(
+                        buf,
+                        Wire.read_#{u}(buf, pos + type_o),
+                        Wire.follow_uoffset(buf, pos + value_o),
+                        depth,
+                        budget
+                      )
+                  end
+              end
+        """
+
+      {:vector, {:union, fqn}} ->
+        {_u, sz} = union_disc_info(fqn, schema)
+
+        """
+              case Wire.vt_slot(buf, vt, vs, #{f.vtable_slot - 2}) do
+                0 -> {[], budget}
+                type_o ->
+                  case #{slot} do
+                    0 -> {[], budget}
+                    value_o ->
+                      types_abs = Wire.follow_uoffset(buf, pos + type_o)
+                      values_abs = Wire.follow_uoffset(buf, pos + value_o)
+                      count = Wire.read_vector_count(buf, types_abs)
+
+                      if count == 0 do
+                        {[], budget}
+                      else
+                        budget = Wire.charge(budget, count * #{sz + 4})
+                        #{fqn_to_module(fqn, ns)}.decode_vec(buf, types_abs + 4, values_abs + 4, count, depth, budget, [])
+                      end
+                  end
+              end
+        """
+
+      {:vector, inner} ->
+        {elem_size, read} = compact_vector_read(inner, schema, ns)
+
+        """
+              case #{slot} do
+                0 -> {[], budget}
+                o ->
+                  abs = Wire.follow_uoffset(buf, pos + o)
+                  count = Wire.read_vector_count(buf, abs)
+
+                  if count == 0 do
+                    {[], budget}
+                  else
+                    budget = Wire.charge(budget, count * #{elem_size})
+                    #{read}
+                  end
+              end
+        """
+
+      _inline_or_string ->
+        f
+        |> field_decode_body(schema, ns)
+        |> String.replace("Wire.read_vtable_field(buf, pos, ", "Wire.vt_slot(buf, vt, vs, ")
+    end
+  end
+
+  # `{element size, expression}` reading a whole vector at `abs` with
+  # `count` elements: fixed-size elements are one sub-binary walked by
+  # a per-kind (or per-struct) reader; strings and tables are walked
+  # by position. The expression yields `{list, budget}`.
+  defp compact_vector_read(inner, schema, ns) do
+    case inner do
+      {:scalar, kind} ->
+        sz = Schema.scalar_size(kind)
+        {sz, "{Wire.vec_#{kind}(binary_part(buf, abs + 4, count * #{sz})), budget}"}
+
+      :string ->
+        {4, "{Wire.vec_strings(buf, abs + 4, count), budget}"}
+
+      {:enum, fqn} ->
+        %SchemaEnum{underlying_type: u} = Schema.get(schema, fqn)
+        sz = Schema.scalar_size(u)
+
+        {sz,
+         "{Enum.map(Wire.vec_#{u}(binary_part(buf, abs + 4, count * #{sz})), &#{fqn_to_module(fqn, ns)}.from_value/1), budget}"}
+
+      {:struct, fqn} ->
+        %SchemaStruct{size: sz} = Schema.get(schema, fqn)
+        # Padding after the last struct's last field is not read (see
+        # `Flatbuf.Codegen.Struct.read_size/2`).
+        slack = sz - Flatbuf.Codegen.Struct.read_size(inner, schema)
+        bytes = if slack == 0, do: "count * #{sz}", else: "count * #{sz} - #{slack}"
+
+        {sz,
+         "{#{fqn_to_module(fqn, ns)}.decode_vec(binary_part(buf, abs + 4, #{bytes})), budget}"}
+
+      {:table, fqn} ->
+        {4, "#{fqn_to_module(fqn, ns)}.decode_vec(buf, abs + 4, count, depth, budget, [])"}
+    end
+  end
+
+  defp compact_build_vec() do
+    """
+
+      @doc false
+      # Build a list of this table in order; returns the addresses in
+      # REVERSE order, the shape `Wire.offset_vector/2` consumes.
+      def build_vec(b, [item | rest], addrs) do
+        {b, addr} = build(b, item)
+        build_vec(b, rest, [addr | addrs])
+      end
+
+      def build_vec(b, [], addrs), do: {b, addrs}
+    """
+  end
+
+  defp build_json_maps(t, schema, ns, compact?) do
     to_json_map_body = build_to_json_map(t, schema, ns)
-    from_json_map_body = build_from_json_map(t, schema, ns)
+    from_json_map_body = build_from_json_map(t, schema, ns, compact?)
     always_emit_keys = always_emit_keys(t)
 
     """
@@ -129,8 +349,8 @@ defmodule Flatbuf.Codegen.Table do
     """
   end
 
-  defp build_verify_funs(t, schema, ns) do
-    verify_body = build_verify_at(t, schema, ns)
+  defp build_verify_funs(t, schema, ns, compact?) do
+    verify_body = build_verify_at(t, schema, ns, compact?)
     verify_top = build_verify_top()
     # Only field clauses consume the verifier's inline_size.
     inline_size_param = if t.fields != [], do: "inline_size", else: "_inline_size"
@@ -330,7 +550,7 @@ defmodule Flatbuf.Codegen.Table do
           end
       end)
 
-    per_field <> if(accessors?, do: key_introspection(t), else: "")
+    per_field <> if(accessors?, do: key_introspection(t, schema), else: "")
   end
 
   # If this table has a `(key)`-marked field, expose:
@@ -338,7 +558,7 @@ defmodule Flatbuf.Codegen.Table do
   # * `__flatbuf__(:key_field)` — the field's atom name.
   # * `__key_at__(buf, pos)` — read the key value at a given table
   #   position; used by `Wire.binary_search_offset_vector/5`.
-  defp key_introspection(t) do
+  defp key_introspection(t, schema) do
     case Enum.find(t.fields, fn f -> Map.get(f.attributes, :key, false) end) do
       nil ->
         ""
@@ -351,9 +571,31 @@ defmodule Flatbuf.Codegen.Table do
 
           @doc \"Read the table's key field (#{f.name}) at the given position.\"
           def __key_at__(buf, pos), do: decode_field_#{f.name}(buf, pos)
+        #{enum_key_order(f, schema)}\
         """
     end
   end
+
+  # A vector keyed by an enum field is ordered by the enum's integer
+  # value (that is what every FlatBuffers writer sorts by), so the
+  # binary search has to compare integers too — not the variant atoms
+  # `__key_at__/2` returns, whose order is alphabetical.
+  defp enum_key_order(%{type: {:enum, fqn}} = f, schema) do
+    %SchemaEnum{underlying_type: u} = enum = Schema.get(schema, fqn)
+
+    """
+
+      @doc false
+      def __key_order_at__(buf, pos) do
+        case Wire.read_vtable_field(buf, pos, #{f.vtable_slot}) do
+          0 -> #{enum_default_int(enum, default_value(f, schema))}
+          o -> Wire.read_#{u}(buf, pos + o)
+        end
+      end
+    """
+  end
+
+  defp enum_key_order(_f, _schema), do: ""
 
   # For each `[KeyedTable]` field on this table, emit a
   # `find_<field>_by_<key>(buf, table_pos, target)` helper that binary
@@ -365,6 +607,16 @@ defmodule Flatbuf.Codegen.Table do
          key_field when not is_nil(key_field) <-
            Enum.find(inner.fields, fn kf -> Map.get(kf.attributes, :key, false) end) do
       mod = fqn_to_module(fqn, ns)
+
+      # Enum keys are searched by integer value; see `enum_key_order/2`.
+      {target, key_fn} =
+        case key_field.type do
+          {:enum, enum_fqn} ->
+            {"#{fqn_to_module(enum_fqn, ns)}.value(target)", "__key_order_at__"}
+
+          _ ->
+            {"target", "__key_at__"}
+        end
 
       """
 
@@ -378,7 +630,7 @@ defmodule Flatbuf.Codegen.Table do
               vec_pos = Wire.follow_uoffset(buf, pos + o)
               count = Wire.read_vector_count(buf, vec_pos)
 
-              case Wire.binary_search_offset_vector(buf, vec_pos, count, target, &#{mod}.__key_at__/2) do
+              case Wire.binary_search_offset_vector(buf, vec_pos, count, #{target}, &#{mod}.#{key_fn}/2) do
                 nil -> nil
                 table_pos -> #{mod}.decode_at(buf, table_pos)
               end
@@ -644,7 +896,33 @@ defmodule Flatbuf.Codegen.Table do
   # Encode (top-level)
   # -----------------------------------------------------------------------
 
-  defp build_encode_top(file_id, verify?) do
+  defp build_encode_top(file_id, verify?, excludes?, compact?) do
+    # The compact flavor threads the budget as an integer:
+    # `decode_at/4` returns `{value, budget_left}`.
+    decode_root =
+      if compact? do
+        """
+        {depth, budget} = Wire.decode_limits(buf, opts)
+
+            try do
+              {value, _budget} = decode_at(buf, Wire.root_table_pos(buf), depth, budget)
+              {:ok, value}
+        """
+      else
+        """
+        {depth, budget} = Wire.limits(buf, opts)
+
+            try do
+              {:ok, decode_at(buf, Wire.root_table_pos(buf), depth, budget)}
+        """
+      end
+      |> String.trim_trailing()
+
+    # With tables excluded (single-module `:exclude`), a union value
+    # naming one of them is one more tagged encode error.
+    excluded_catch =
+      if excludes?, do: "\n      {:excluded_union_member, _} = err -> {:error, err}", else: ""
+
     verify_hint =
       if verify?, do: " For\n  untrusted input, call `verify/2` first.", else: ""
 
@@ -686,10 +964,7 @@ defmodule Flatbuf.Codegen.Table do
       \"\"\"
       @spec decode(binary(), keyword()) :: {:ok, t()} | {:error, term()}
       def decode(buf, opts \\\\ []) when is_binary(buf) and is_list(opts) do
-        {depth, budget} = Wire.limits(buf, opts)
-
-        try do
-          {:ok, decode_at(buf, Wire.root_table_pos(buf), depth, budget)}
+        #{decode_root}
         rescue
           e in [MatchError, ArgumentError, FunctionClauseError] ->
             {:error, {:malformed_buffer, e}}
@@ -739,7 +1014,7 @@ defmodule Flatbuf.Codegen.Table do
         catch
           {:flatbuf_required, _} = err -> {:error, err}
           {:scalar_out_of_range, _, _, _} = err -> {:error, err}
-          {:invalid_scalar, _, _, _} = err -> {:error, err}
+          {:invalid_scalar, _, _, _} = err -> {:error, err}#{excluded_catch}
         end
       end
 
@@ -757,7 +1032,7 @@ defmodule Flatbuf.Codegen.Table do
         catch
           {:flatbuf_required, _} = err -> {:error, err}
           {:scalar_out_of_range, _, _, _} = err -> {:error, err}
-          {:invalid_scalar, _, _, _} = err -> {:error, err}
+          {:invalid_scalar, _, _, _} = err -> {:error, err}#{excluded_catch}
         end
       end
     """
@@ -931,15 +1206,35 @@ defmodule Flatbuf.Codegen.Table do
   # Emit an `Enum.sort_by` expression for a list of `fqn` table
   # structs, sorted by the table's `(key)` field. If `fqn` has no key
   # field, the list is left as-is (no-op).
-  defp sort_by_key_step(fqn, schema) do
+  #
+  # The sort key is the value that ends up on the wire: an element
+  # that leaves the key out is written with (and so must sort as) the
+  # field's default, and an enum key sorts by its integer value, not
+  # by the atom's spelling.
+  defp sort_by_key_step(fqn, schema, ns) do
     case Schema.get(schema, fqn) do
       %Table{fields: fields} ->
         case Enum.find(fields, fn f -> Map.get(f.attributes, :key, false) end) do
           nil ->
             "list"
 
-          %{name: key_name} ->
-            "Enum.sort_by(list, fn item -> Map.get(item, #{inspect(key_name)}) end)"
+          %{name: key_name} = f ->
+            default = inspect(default_value(f, schema))
+            lookup = "Map.get(item, #{inspect(key_name)}, #{default})"
+
+            key =
+              case f.type do
+                {:scalar, _} when f.default != :null ->
+                  lookup
+
+                {:enum, enum_fqn} when f.default != :null ->
+                  "#{fqn_to_module(enum_fqn, ns)}.value(#{lookup})"
+
+                _ ->
+                  "Map.get(item, #{inspect(key_name)})"
+              end
+
+            "Enum.sort_by(list, fn item -> #{key} end)"
         end
 
       _ ->
@@ -947,7 +1242,7 @@ defmodule Flatbuf.Codegen.Table do
     end
   end
 
-  defp build_required_check(%Table{fields: fields}) do
+  defp build_required_check(%Table{fields: fields}, compact?) do
     # A field that is both `required` and `deprecated` is not enforced:
     # the encoder never writes deprecated slots, so demanding a value
     # we'd then throw away would make the table impossible to encode.
@@ -963,6 +1258,11 @@ defmodule Flatbuf.Codegen.Table do
     case required do
       [] ->
         ""
+
+      _ when compact? ->
+        Enum.map_join(required, "", fn f ->
+          "    if Map.get(value, #{inspect(f.name)}) == nil, do: throw({:flatbuf_required, #{inspect(f.name)}})\n"
+        end)
 
       _ ->
         names = Enum.map(required, & &1.name)
@@ -996,29 +1296,33 @@ defmodule Flatbuf.Codegen.Table do
     Enum.reject(fields, &Map.get(&1.attributes, :deprecated, false))
   end
 
-  defp build_encode_build(t, schema, ns) do
+  defp build_encode_build(t, schema, ns, compact?) do
     # `(deprecated)` fields are skipped on the encode side and still
     # accepted on the decode side, matching flatc's generated
     # builders, which emit no setter for them. The remaining fields
     # keep their id-derived vtable slots, so the deprecated slot stays
     # reserved on the wire — it's simply never written.
     live = %{t | fields: reject_deprecated(t.fields)}
-    {prelude_lines, addrs_per_field} = build_subobject_prelude(live, schema, ns)
-    field_add_lines = build_field_adds(live, schema, addrs_per_field, ns)
+    {prelude_lines, addrs_per_field} = build_subobject_prelude(live, schema, ns, compact?)
+    field_add_lines = build_field_adds(live, schema, addrs_per_field, ns, compact?)
 
-    """
-        b = builder
-    #{prelude_lines}    b = Wire.start_table(b)
-    #{field_add_lines}    Wire.end_table(b)
-    """
+    if compact? and live.fields == [] do
+      "    Wire.empty_table(builder)\n"
+    else
+      """
+          b = builder
+      #{prelude_lines}    b = Wire.start_table(b)
+      #{field_add_lines}    Wire.end_table(b)
+      """
+    end
   end
 
   # For each field that references a sub-object (string/vector/sub-table),
   # emit code that builds it and stores its addr into a local variable.
-  defp build_subobject_prelude(t, schema, ns) do
+  defp build_subobject_prelude(t, schema, ns, compact?) do
     {lines, addrs} =
       Enum.map_reduce(t.fields, %{}, fn f, acc ->
-        case build_subobject_for_field(f, schema, ns) do
+        case build_subobject_for_field(f, schema, ns, compact?) do
           nil ->
             {"", acc}
 
@@ -1030,7 +1334,7 @@ defmodule Flatbuf.Codegen.Table do
     {Enum.join(lines), addrs}
   end
 
-  defp build_subobject_for_field(f, schema, ns) do
+  defp build_subobject_for_field(f, schema, ns, compact?) do
     var = "addr_#{f.name}"
     field_lookup = "Map.get(value, #{inspect(f.name)})"
 
@@ -1084,13 +1388,15 @@ defmodule Flatbuf.Codegen.Table do
 
                   discs = Enum.map(pairs, &elem(&1, 0))
                   addrs = Enum.map(pairs, &elem(&1, 1))
-                  {b, vals_addr} = Wire.create_offset_vector(b, addrs)
-                  {b, types_addr} = Wire.create_scalar_vector(b, discs, #{sz}, #{sz}, &Wire.push_#{u}/2)
+                  #{union_vector_write(f, u, sz, compact?)}
                   {b, types_addr, vals_addr}
               end
         """
 
         {{:union_vec, types_var, var}, line}
+
+      {:vector, inner} when compact? ->
+        {var, compact_vector_prelude(f, var, field_lookup, inner, schema, ns)}
 
       {:vector, inner} ->
         line = build_vector_prelude(f, var, field_lookup, inner, schema, ns)
@@ -1128,6 +1434,64 @@ defmodule Flatbuf.Codegen.Table do
       _ ->
         nil
     end
+  end
+
+  defp union_vector_write(_f, u, sz, false) do
+    "{b, vals_addr} = Wire.create_offset_vector(b, addrs)\n" <>
+      "{b, types_addr} = Wire.create_scalar_vector(b, discs, #{sz}, #{sz}, &Wire.push_#{u}/2)"
+  end
+
+  defp union_vector_write(f, u, sz, true) do
+    "{b, vals_addr} = Wire.union_offset_vector(b, :lists.reverse(addrs))\n" <>
+      "{b, types_addr} = Wire.create_vector(b, Wire.pack_#{u}(discs, #{inspect(f.name)}, <<>>), length(discs), #{sz}, #{sz})"
+  end
+
+  # Compact flavor: the body of a vector of fixed-size elements is
+  # packed into one binary (validating as it goes) and written in one
+  # step; strings and tables are written by a recursive helper instead
+  # of a closure per field.
+  defp compact_vector_prelude(f, var, field_lookup, inner, schema, ns) do
+    force = force_align(f)
+    name = inspect(f.name)
+
+    write =
+      case inner do
+        {:scalar, kind} ->
+          sz = Schema.scalar_size(kind)
+
+          "Wire.create_vector(b, Wire.pack_#{kind}(list, #{name}, <<>>), length(list), #{sz}, #{max(sz, force)})"
+
+        :string ->
+          "{b, addrs} = Wire.create_strings(b, list, [])\nWire.offset_vector(b, addrs)"
+
+        {:table, fqn} ->
+          "list = #{sort_by_key_step(fqn, schema, ns)}\n" <>
+            "{b, addrs} = #{fqn_to_module(fqn, ns)}.build_vec(b, list, [])\n" <>
+            "Wire.offset_vector(b, addrs)"
+
+        {:enum, fqn} ->
+          %SchemaEnum{underlying_type: u} = Schema.get(schema, fqn)
+          sz = Schema.scalar_size(u)
+          kind = if u == :bool, do: :u8, else: u
+
+          "Wire.create_vector(b, Wire.pack_#{kind}(Enum.map(list, &#{fqn_to_module(fqn, ns)}.value/1), #{name}, <<>>), length(list), #{sz}, #{max(sz, force)})"
+
+        {:struct, fqn} ->
+          %SchemaStruct{size: sz, align: al} = Schema.get(schema, fqn)
+
+          "Wire.create_vector(b, #{fqn_to_module(fqn, ns)}.encode_vec(list), length(list), #{sz}, #{max(al, force)})"
+      end
+
+    """
+        {b, #{var}} =
+          case #{field_lookup} do
+            nil ->
+              {b, nil}
+
+            list when is_list(list) ->
+              #{write}
+          end
+    """
   end
 
   defp force_align(%{attributes: attrs}) do
@@ -1192,7 +1556,7 @@ defmodule Flatbuf.Codegen.Table do
         # that field's value before writing — so the wire order is
         # ascending by key and `find_<field>_by_<key>/3` (which does
         # a binary search) actually finds matches.
-        sort_step = sort_by_key_step(fqn, schema)
+        sort_step = sort_by_key_step(fqn, schema, ns)
 
         """
             {b, #{var}} =
@@ -1236,6 +1600,11 @@ defmodule Flatbuf.Codegen.Table do
 
       {:struct, fqn} ->
         %SchemaStruct{size: sz, align: al} = Schema.get(schema, fqn)
+        # `force_align` positions the vector body as a whole
+        # (`start_vector`); the elements inside it are packed at the
+        # struct's own alignment. Aligning each element to the forced
+        # value would pad between elements whenever the struct size is
+        # not a multiple of it.
         elem_align = max(al, force)
         mod = fqn_to_module(fqn, ns)
 
@@ -1253,7 +1622,7 @@ defmodule Flatbuf.Codegen.Table do
                     list
                     |> Enum.reverse()
                     |> Enum.reduce(b1, fn item, acc ->
-                      acc = Wire.align(acc, #{elem_align})
+                      acc = Wire.align(acc, #{al})
                       bin = #{mod}.encode(item)
                       %{acc | bytes: [bin | acc.bytes], size: acc.size + byte_size(bin)}
                     end)
@@ -1270,10 +1639,94 @@ defmodule Flatbuf.Codegen.Table do
     end
   end
 
-  defp build_field_adds(t, schema, addrs, ns) do
+  defp build_field_adds(t, schema, addrs, ns, compact?) do
     t.fields
     |> Enum.reverse()
-    |> Enum.map_join("", fn f -> build_field_add(f, schema, addrs, ns) end)
+    |> Enum.map_join("", fn f ->
+      if compact?,
+        do: compact_field_add(f, schema, addrs, ns),
+        else: build_field_add(f, schema, addrs, ns)
+    end)
+  end
+
+  # Compact flavor of the inline (scalar / enum / union discriminator)
+  # field writes: per-kind helpers instead of a validator dispatching
+  # on a kind atom plus a captured push function. Offset and struct
+  # fields are written as in the regular output.
+  defp compact_field_add(f, schema, addrs, ns) do
+    slot = f.vtable_slot
+    name = inspect(f.name)
+
+    case f.type do
+      {:scalar, kind} ->
+        default = default_value(f, schema)
+
+        hashed = fn raw ->
+          case Map.get(f.attributes, :hash) do
+            nil -> raw
+            alg when is_binary(alg) -> "Wire.maybe_#{alg}(#{raw})"
+          end
+        end
+
+        if f.default == :null do
+          # Optional (`= null`): nil omits the slot, anything else is
+          # written even when it equals the type's zero value.
+          """
+              b =
+                case #{hashed.("Map.get(value, #{name})")} do
+                  nil -> b
+                  v -> Wire.put_#{kind}(b, #{slot}, Wire.check_#{kind}(v, #{name}))
+                end
+          """
+        else
+          value = hashed.("Map.get(value, #{name}, #{inspect(default)})")
+
+          """
+              b = Wire.add_#{kind}(b, #{slot}, Wire.check_#{kind}(#{value}, #{name}), #{inspect(default)})
+          """
+        end
+
+      {:enum, fqn} ->
+        %SchemaEnum{underlying_type: u} = enum_rec = Schema.get(schema, fqn)
+        optional? = f.default == :null
+        default = default_value(f, schema)
+        mod = fqn_to_module(fqn, ns)
+        # `value/1` only returns values the schema declares, all of
+        # which the resolver has range-checked — no runtime check.
+        kind = if u == :bool, do: :u8, else: u
+
+        nil_branch =
+          if optional? or default == nil,
+            do: "b",
+            else: "throw({:invalid_scalar, #{name}, #{inspect(kind)}, nil})"
+
+        {lookup, write} =
+          if optional? do
+            {"Map.get(value, #{name})", "Wire.put_#{kind}(b, #{slot}, #{mod}.value(v))"}
+          else
+            {"Map.get(value, #{name}, #{inspect(default)})",
+             "Wire.add_#{kind}(b, #{slot}, #{mod}.value(v), #{enum_default_int(enum_rec, default)})"}
+          end
+
+        """
+            b =
+              case #{lookup} do
+                nil -> #{nil_branch}
+                v -> #{write}
+              end
+        """
+
+      {:union, fqn} ->
+        {u, _sz} = union_disc_info(fqn, schema)
+
+        """
+            b = Wire.add_field_offset(b, #{slot}, addr_#{f.name})
+            b = Wire.add_#{u}(b, #{slot - 2}, disc_#{f.name}, 0)
+        """
+
+      _ ->
+        build_field_add(f, schema, addrs, ns)
+    end
   end
 
   defp build_field_add(f, schema, addrs, ns) do
@@ -1459,7 +1912,7 @@ defmodule Flatbuf.Codegen.Table do
   defp recurses_field?({:vector, {:union, _}}), do: true
   defp recurses_field?(_), do: false
 
-  defp build_verify_at(t, schema, ns) do
+  defp build_verify_at(t, schema, ns, compact?) do
     # Deprecated fields keep their per-field content clause: our
     # decoder still reads them when present, so the verifier must
     # cover everything decode dereferences. Only the *required*
@@ -1469,7 +1922,7 @@ defmodule Flatbuf.Codegen.Table do
     # verifier likewise skips the check for deprecated fields.
     field_clauses =
       t.fields
-      |> Enum.map(fn f -> verify_field(f, schema, ns) end)
+      |> Enum.map(fn f -> verify_field(f, schema, ns, compact?) end)
       |> Enum.reject(&(&1 == ""))
 
     required_clauses =
@@ -1508,22 +1961,29 @@ defmodule Flatbuf.Codegen.Table do
   # table's inline area via `Wire.verify_inline_field/3` — scalars and
   # inline structs in full, offset-typed fields for their 4-byte
   # uoffset — before anything dereferences it.
-  defp verify_field(f, schema, ns) do
+  defp verify_field(f, schema, ns, compact?) do
+    # Fields whose check can only fail in one of the Wire primitives
+    # (a 2-tuple error, never a nested path). The compact flavor wraps
+    # those with `verify_leaf/2`, so that in a module where every
+    # helper is private neither wrapper carries a clause that nothing
+    # can reach.
+    leaf = if compact?, do: "Wire.verify_leaf", else: "Wire.verify_path"
+
     case f.type do
       {:scalar, kind} ->
-        verify_inline_only_field(f, Schema.scalar_size(kind))
+        verify_inline_only_field(f, Schema.scalar_size(kind), leaf)
 
       {:enum, fqn} ->
         %SchemaEnum{underlying_type: u} = Schema.get(schema, fqn)
-        verify_inline_only_field(f, Schema.scalar_size(u))
+        verify_inline_only_field(f, Schema.scalar_size(u), leaf)
 
       {:struct, fqn} ->
         %SchemaStruct{size: sz} = Schema.get(schema, fqn)
-        verify_inline_only_field(f, sz)
+        verify_inline_only_field(f, sz, leaf)
 
       :string ->
         """
-        :ok <- Wire.verify_path(
+        :ok <- #{leaf}(
                  (case Wire.read_vtable_field(buf, pos, #{f.vtable_slot}) do
                     0 -> :ok
                     o ->
@@ -1539,7 +1999,7 @@ defmodule Flatbuf.Codegen.Table do
         verify_union_vector_field(f, fqn, schema, ns)
 
       {:vector, inner} ->
-        verify_vector_field(f, inner, schema, ns)
+        verify_vector_field(f, inner, schema, ns, leaf)
 
       {:table, fqn} ->
         mod = fqn_to_module(fqn, ns)
@@ -1584,9 +2044,9 @@ defmodule Flatbuf.Codegen.Table do
     end
   end
 
-  defp verify_inline_only_field(f, field_bytes) do
+  defp verify_inline_only_field(f, field_bytes, leaf) do
     """
-    :ok <- Wire.verify_path(
+    :ok <- #{leaf}(
              (case Wire.read_vtable_field(buf, pos, #{f.vtable_slot}) do
                 0 -> :ok
                 o -> Wire.verify_inline_field(inline_size, o, #{field_bytes})
@@ -1647,7 +2107,7 @@ defmodule Flatbuf.Codegen.Table do
     """
   end
 
-  defp verify_vector_field(f, inner, schema, ns) do
+  defp verify_vector_field(f, inner, schema, ns, leaf) do
     case vector_elem_verify(inner, schema, ns) do
       # Fixed-size inline elements (scalars, enums, structs):
       # `Wire.verify_vector_at/3` has already bounds-checked the whole
@@ -1655,7 +2115,7 @@ defmodule Flatbuf.Codegen.Table do
       # element.
       {elem_size, :inline} ->
         """
-        :ok <- Wire.verify_path(
+        :ok <- #{leaf}(
                  (case Wire.read_vtable_field(buf, pos, #{f.vtable_slot}) do
                     0 -> :ok
                     o ->
@@ -1769,7 +2229,7 @@ defmodule Flatbuf.Codegen.Table do
     end)
   end
 
-  defp build_from_json_map(t, schema, ns) do
+  defp build_from_json_map(t, schema, ns, compact?) do
     Enum.map_join(t.fields, "", fn f ->
       key = inspect(Atom.to_string(f.name))
 
@@ -1805,6 +2265,9 @@ defmodule Flatbuf.Codegen.Table do
             case Map.get(f.attributes, :hash) do
               nil ->
                 expr
+
+              alg when is_binary(alg) and compact? ->
+                "Wire.maybe_#{alg}(#{expr})"
 
               alg when is_binary(alg) ->
                 "Wire.maybe_hash(#{expr}, #{inspect(String.to_atom(alg))})"

@@ -32,8 +32,10 @@ defmodule Flatbuf.SingleModuleTest do
   alias Flatbuf.Test.PropSchemas
   alias Flatbuf.Test.ValueGen
 
-  @runs 60
-  @corrupt_runs 40
+  # `FLATBUF_PROPERTY_SCALE=20 mix test` multiplies every run count.
+  @scale String.to_integer(System.get_env("FLATBUF_PROPERTY_SCALE", "1"))
+  @runs 60 * @scale
+  @corrupt_runs 40 * @scale
 
   # The Arrow schemas are recursive (`Field.children`), and the value
   # generators build their tree eagerly — bound it.
@@ -120,7 +122,7 @@ defmodule Flatbuf.SingleModuleTest do
     for root <- @arrow_roots do
       property "arrow #{root}" do
         info = info(:arrow)
-        assert_equivalent(info, "Arrow.Ipc.Flatbuf." <> unquote(root), 25)
+        assert_equivalent(info, "Arrow.Ipc.Flatbuf." <> unquote(root), 25 * @scale)
       end
     end
   end
@@ -553,8 +555,8 @@ defmodule Flatbuf.SingleModuleTest do
 
       assert source =~ "def decode_monster("
       refute source =~ "def decode_weapon("
-      assert source =~ "defp weapon__decode_at("
-      assert source =~ "defp weapon__build("
+      assert source =~ "defp table__decode_at(@tag_weapon, "
+      assert source =~ "defp table__build(@tag_weapon, "
     end
 
     test "an unknown root is a clear error", %{schema: schema} do

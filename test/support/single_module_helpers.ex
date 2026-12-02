@@ -38,6 +38,14 @@ defmodule Flatbuf.Test.SingleModule do
   across the two outputs: exceptions carried in error tuples mention
   module and function names, so only their type is kept.
   """
+  # A malformed buffer fails a bounds-checked read in both outputs, but
+  # not the same kind of read: the multi-module readers slice with
+  # `binary_part/3` (`ArgumentError`), the single module's match on
+  # the buffer (`MatchError`). Which exception is carried is not part
+  # of the contract; that the buffer is rejected as malformed is.
+  def comparable({:error, {:malformed_buffer, exception}}) when is_exception(exception),
+    do: {:error, :malformed_buffer}
+
   def comparable({:error, {tag, %_{} = exception}}) when is_exception(exception),
     do: {:error, {tag, exception.__struct__}}
 

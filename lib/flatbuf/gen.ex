@@ -26,7 +26,8 @@ defmodule Flatbuf.Gen do
           accessors: boolean(),
           moduledoc: boolean(),
           single_module: module() | String.t() | nil,
-          roots: [String.t()]
+          roots: [String.t()],
+          exclude: [String.t()]
         ]
 
   # Generation options shared verbatim by the CLI tasks, the Mix
@@ -50,7 +51,8 @@ defmodule Flatbuf.Gen do
       accessors: :boolean,
       moduledoc: :boolean,
       single_module: :string,
-      root: :keep
+      root: :keep,
+      exclude: :keep
     ]
   end
 
@@ -67,7 +69,8 @@ defmodule Flatbuf.Gen do
       include: Keyword.get_values(opts, :include),
       niceties: parse_niceties(opts[:niceties]),
       single_module: opts[:single_module],
-      roots: Keyword.get_values(opts, :root)
+      roots: Keyword.get_values(opts, :root),
+      exclude: Keyword.get_values(opts, :exclude)
     ] ++ Keyword.take(opts, @feature_flags)
   end
 
@@ -95,7 +98,8 @@ defmodule Flatbuf.Gen do
       include: Keyword.get(config, :include, []),
       niceties: validate_niceties!(Keyword.get(config, :niceties, [])),
       single_module: Keyword.get(config, :single_module),
-      roots: Keyword.get(config, :roots, [])
+      roots: Keyword.get(config, :roots, []),
+      exclude: Keyword.get(config, :exclude, [])
     ] ++ flags
   end
 
@@ -122,7 +126,8 @@ defmodule Flatbuf.Gen do
       namespace: opts[:namespace],
       niceties: Keyword.get(opts, :niceties, []),
       single_module: single,
-      roots: roots
+      roots: roots,
+      exclude: Keyword.get(opts, :exclude) || []
     ] ++ Enum.map(@feature_flags, &{&1, Keyword.get(opts, &1, true)})
   end
 
@@ -248,8 +253,9 @@ defmodule Flatbuf.Gen do
   def format_error({tag, _, _} = reason) when tag == :name_collision,
     do: Codegen.format_error(reason)
 
-  def format_error({tag, _} = reason) when tag in [:unknown_root, :invalid_option],
-    do: Codegen.format_error(reason)
+  def format_error({tag, _} = reason)
+      when tag in [:unknown_root, :unknown_exclude, :invalid_option],
+      do: Codegen.format_error(reason)
 
   def format_error(reason) when is_tuple(reason) and tuple_size(reason) >= 2 do
     list = Tuple.to_list(reason)

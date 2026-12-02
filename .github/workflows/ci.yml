@@ -5,7 +5,13 @@
 #   lint          — compile (warnings as errors), formatting, credo.
 #   test-offline  — `mix test` with NO corpus: proves a fresh clone is green.
 #   test-full     — fetches the pinned upstream corpus + flatc binary
-#                   (both cached) and runs the full suite.
+#                   (both cached) and runs the full suite. The suite
+#                   refuses to start without them and the job fails if
+#                   any test is skipped, so the flatc differential
+#                   tests cannot silently drop out.
+#
+# The test jobs also dialyze generated code (tests tagged `:dialyzer`);
+# their PLT lives under _build and rides the build cache.
 #   dialyzer      — success typing, with the PLT cached.
 #
 # The corpus/flatc release tag below must match the @tag pinned in
@@ -136,7 +142,21 @@ jobs:
       - name: Fetch flatc
         run: MIX_ENV=test mix flatbuf.fetch_flatc
 
-      - run: mix test
+      # FLATBUF_REQUIRE_ORACLE makes the suite refuse to start without
+      # the corpus and flatc (see test/test_helper.exs) instead of
+      # skipping the differential tests, and nothing may be skipped
+      # here at all: everything a skip is gated on was just fetched.
+      - name: Run the full suite
+        shell: bash
+        env:
+          FLATBUF_REQUIRE_ORACLE: "1"
+        run: |
+          set -o pipefail
+          mix test 2>&1 | tee test.log
+          if grep -Eq '[1-9][0-9]* skipped' test.log; then
+            echo "::error::tests were skipped in the full job"
+            exit 1
+          fi
 
   dialyzer:
     runs-on: ubuntu-latest

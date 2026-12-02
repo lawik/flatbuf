@@ -45,10 +45,69 @@ generated code.
   …), tables and structs as plain maps with `<type>_t()` typespecs,
   wire helpers folded in as private functions, and unreachable private
   functions dropped. `--root TABLE` (`roots: [...]`) limits the public
-  entry points and removes everything they cannot reach. Behaviour is
-  identical to the multi-module output, which it is derived from.
+  entry points and removes everything they cannot reach. It writes the
+  same bytes as the multi-module output and decodes to the same data
+  (as maps); the suite checks one against the other.
+  - Only what the schemas use is emitted — one small helper per scalar
+    kind in use instead of helpers that dispatch on a kind, no hash or
+    verifier code unless needed — so the module compiles without
+    warnings and is dialyzer-clean as generated, with no ignore file
+    needed in the consuming project.
+  - The code is laid out for speed and size rather than copied from
+    the multi-module output: the vtable is located once per table and
+    fields are read inline, readers match on the buffer instead of
+    slicing it with `binary_part/3`, vectors of scalars and structs
+    are read and written whole, the decode budget is a threaded
+    integer instead of an `:atomics` counter, the builder merges its
+    map updates and shares vtables without building a binary per
+    table, and the per-table decoders/builders are clauses of two
+    functions selected by a tag. Measured on the Arrow IPC schemas
+    (`--root Message --root Footer --no-json --no-verify`) against the
+    multi-module code folded into one module unchanged, on Elixir
+    1.20 / OTP 29: decoding a RecordBatch message (10 nodes, 20
+    buffers) 2.9 µs → 0.66 µs, a 20-field Schema message 19 µs →
+    7.1 µs; encoding them 8.1 µs → 2.7 µs and 71 µs → 25 µs; stripped
+    BEAM 28.2 KB → 23.8 KB (loaded code 62.6 KB → 52.6 KB); atoms
+    536 → 329; generated source 3813 → 3403 lines.
+  - The exception carried by `{:error, {:malformed_buffer, e}}` is
+    usually a `MatchError` here, where the multi-module output has an
+    `ArgumentError`.
+- `--exclude TABLE` (`exclude: [...]`, repeatable) for single-module
+  output: leaves a table out together with everything only it reaches,
+  without touching a vendored `.fbs` file. A union value of an
+  excluded table decodes to `{:error, {:excluded_union_member,
+  :Variant}}`, is the same error on encode, and fails `verify` with
+  that reason. Unknown names, a table that is also a root, and a table
+  a remaining field refers to directly are generation errors. For
+  Arrow, `--exclude Tensor --exclude SparseTensor` takes the module
+  above from 23.8 KB to 19.8 KB stripped (52.6 KB → 42.1 KB loaded),
+  329 → 303 atoms and 3403 → 2668 lines.
 - `Flatbuf.Codegen.generate_all/2` generates several schemas as one
   unit; `Flatbuf.Codegen.validate/2` reports naming problems up front.
+
+### Fixed
+
+All four affect both output shapes; regenerate.
+
+- `(force_align: N)` on a vector of structs whose size is not a
+  multiple of `N` padded every element to `N`, so all but the first
+  decoded as garbage. The vector body is aligned as a whole and its
+  elements are contiguous.
+- A struct float field holding `:nan`, `:infinity` or `:neg_infinity`
+  — what the decoder returns for those bit patterns — could not be
+  encoded (`{:error, {:invalid_input, _}}`). Struct float fields and
+  fixed arrays of floats now write the specials like table fields do.
+- A value that is neither an integer nor a string in a
+  `(hash: "...")` field made `encode/1` raise `CondClauseError`; it
+  returns `{:error, {:invalid_scalar, field, kind, value}}`.
+- A vector of `(key)`ed tables was sorted by the key as given in the
+  input map rather than as written: an element that left the key out
+  sorted last instead of at the key's default, and an enum key sorted
+  by the variant's name instead of its value. Either left the vector
+  out of key order on the wire, where binary-search lookups (ours and
+  every other implementation's) miss entries. The sort uses the
+  written value, and `find_<field>_by_<key>/3` compares enum keys by
+  value.
 
 ### Changed
 
@@ -73,6 +132,12 @@ generated code.
 ### Housekeeping
 
 - CI also runs on Elixir 1.20 / OTP 29.
+- CI's full job refuses to run without the upstream corpus and
+  `flatc`, and fails if any test is skipped — a failed fetch can no
+  longer turn the differential suites into silent skips.
+- The suite dialyzes generated single-module code (tests tagged
+  `:dialyzer`; the PLT is built once under `_build`), and
+  `FLATBUF_PROPERTY_SCALE=N` multiplies the property run counts.
 - Dependencies updated; the unused direct `:igniter` dev dependency is
   gone, and with it the `mint`/`req` chain that `mix hex.audit` flagged.
 

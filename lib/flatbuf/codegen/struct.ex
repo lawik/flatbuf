@@ -21,12 +21,18 @@ defmodule Flatbuf.Codegen.Struct do
     module_name = fqn_to_module(s.name, ns)
     module_atom = Module.concat([module_name])
 
+    compact? = Keyword.get(opts, :compact, false)
+
     defstruct_fields = build_defstruct(s)
     type_spec = build_type_spec(s, schema, ns)
-    decode_body = build_decode(s, schema, ns)
-    encode_body = build_encode(s, schema, ns)
-    array_helpers = build_array_helpers(s, schema, ns)
+    encode_body = build_encode(s, schema, ns, compact?)
+    array_helpers = build_array_helpers(s, schema, ns, compact?)
     json_funs = if Keyword.get(opts, :json, true), do: build_json_funs(s, schema, ns), else: ""
+
+    decode_funs =
+      if compact?,
+        do: build_compact_decode(s, schema, ns),
+        else: build_decode_at(s, schema, ns)
 
     source = """
     defmodule #{module_name} do
@@ -41,23 +47,213 @@ defmodule Flatbuf.Codegen.Struct do
       def __flatbuf__(:struct_size), do: #{s.size}
       def __flatbuf__(:struct_align), do: #{s.align}
 
-      @doc "Decode a struct from `buf` at the given absolute position."
-      @spec decode_at(binary(), non_neg_integer()) :: t()
-      def decode_at(buf, pos) do
-        %__MODULE__{
-    #{decode_body}    }
-      end
-
+    #{decode_funs}
       @doc "Serialize this struct to a binary of exactly `#{s.size}` bytes."
       @spec encode(t() | map()) :: binary()
       def encode(value) do
         _ = value
     #{encode_body}  end
-    #{json_funs}
+    #{if compact?, do: compact_encode_vec(), else: float_helpers(s, schema)}#{json_funs}
     #{array_helpers}end
     """
 
     {module_atom, source}
+  end
+
+  defp build_decode_at(s, schema, ns) do
+    """
+      @doc "Decode a struct from `buf` at the given absolute position."
+      @spec decode_at(binary(), non_neg_integer()) :: t()
+      def decode_at(buf, pos) do
+        %__MODULE__{
+    #{build_decode(s, schema, ns)}    }
+      end
+    """
+  end
+
+  # ----------------------------------------------------------------------
+  # Compact flavor (single-module output)
+  #
+  # A struct's layout is fixed, so the whole struct — nested structs
+  # included — is read with ONE binary pattern instead of a read per
+  # field, and a vector (or fixed array) of structs is a walk over a
+  # sub-binary with that same pattern.
+  # ----------------------------------------------------------------------
+
+  defp build_compact_decode(s, schema, ns) do
+    {full, expr, _n} = compact_pattern(s, schema, ns, 0, false)
+    {trimmed, ^expr, _n} = compact_pattern(s, schema, ns, 0, true)
+    full = Enum.join(full, ", ")
+    trimmed = Enum.join(trimmed, ", ")
+
+    # Only a struct that ends in padding has a shorter "last element"
+    # form; for the others that clause would repeat the general one.
+    last_clause =
+      if trimmed == full do
+        ""
+      else
+        "  def decode_vec(<<#{trimmed}>>), do: [#{expr}]\n\n"
+      end
+
+    """
+      @doc "Decode a struct from `buf` at the given absolute position."
+      @spec decode_at(binary(), non_neg_integer()) :: t()
+      def decode_at(buf, pos) do
+        <<_::binary-size(^pos), #{trimmed}, _::binary>> = buf
+        #{expr}
+      end
+
+      @doc false
+      # Decode a binary holding back-to-back structs (a vector body or
+      # a fixed array). Padding after the last field of the LAST struct
+      # may be missing — see `read_size/2`.
+      def decode_vec(<<>>), do: []
+
+    #{last_clause}  def decode_vec(<<#{full}, rest::binary>>) do
+        [#{expr} | decode_vec(rest)]
+      end
+    """
+  end
+
+  @doc false
+  # The number of bytes a read of `type` touches: everything up to the
+  # end of its last scalar, i.e. its size minus any padding after the
+  # last field (of the last nested struct or array element). The
+  # field-at-a-time readers of the regular output never look at that
+  # padding, so a struct sitting at the very end of a buffer decodes
+  # even when the padding was cut off; the pattern-based readers
+  # require exactly the same bytes, no more.
+  @spec read_size(Flatbuf.Schema.type_spec(), Schema.t()) :: non_neg_integer()
+  def read_size({:struct, fqn}, schema) do
+    %SchemaStruct{layout: layout} = Schema.get(schema, fqn)
+    last = List.last(layout)
+    last.offset + read_size(last.field.type, schema)
+  end
+
+  def read_size({:array, inner, count}, schema) do
+    {elem_size, _align} = scalar_or_struct_size_align(inner, schema)
+    (count - 1) * elem_size + read_size(inner, schema)
+  end
+
+  def read_size(scalar_or_enum, schema),
+    do: scalar_or_enum |> scalar_or_struct_size_align(schema) |> elem(0)
+
+  defp compact_encode_vec() do
+    """
+
+      @doc false
+      # A list of structs serialized back to back, as iodata.
+      def encode_vec([item | rest]), do: [encode(item) | encode_vec(rest)]
+      def encode_vec([]), do: []
+    """
+  end
+
+  # `{segments, expr, next_var}`: the bit-syntax segments covering the
+  # struct's bytes (interior padding included) and the expression
+  # building its value from the variables those segments bind (`v0`,
+  # `v1`, … numbered from `n`). With `trim?` the segments stop at the
+  # end of the last scalar (`read_size/2`); without, they cover the
+  # struct's full size.
+  defp compact_pattern(%SchemaStruct{} = s, schema, ns, n, trim?) do
+    last = length(s.layout) - 1
+
+    {segments, fields, cursor, n} =
+      s.layout
+      |> Enum.with_index()
+      |> Enum.reduce({[], [], 0, n}, fn {entry, index}, {segments, fields, cursor, n} ->
+        f = entry.field
+        segments = pad_segment(segments, entry.offset - cursor)
+
+        {field_segments, expr, n} =
+          compact_field(f.type, entry, schema, ns, n, trim? and index == last)
+
+        {Enum.reverse(field_segments) ++ segments, ["#{f.name}: #{expr}" | fields],
+         entry.offset + entry.size, n}
+      end)
+
+    segments = if trim?, do: segments, else: pad_segment(segments, s.size - cursor)
+    expr = "%#{fqn_to_module(s.name, ns)}{" <> Enum.join(Enum.reverse(fields), ", ") <> "}"
+    {Enum.reverse(segments), expr, n}
+  end
+
+  defp pad_segment(segments, 0), do: segments
+  defp pad_segment(segments, pad) when pad > 0, do: ["_::size(#{pad * 8})" | segments]
+
+  defp compact_field({:scalar, :bool}, _entry, _schema, _ns, n, _trim?),
+    do: {["v#{n}::8"], "v#{n} != 0", n + 1}
+
+  defp compact_field({:scalar, kind}, _entry, _schema, _ns, n, _trim?) when kind in [:f32, :f64],
+    do:
+      {["v#{n}::little-#{Schema.scalar_size(kind) * 8}"], "Wire.#{kind}_from_bits(v#{n})", n + 1}
+
+  defp compact_field({:scalar, kind}, _entry, _schema, _ns, n, _trim?),
+    do: {["v#{n}::#{scalar_bin_spec(kind)}"], "v#{n}", n + 1}
+
+  defp compact_field({:enum, fqn}, _entry, schema, ns, n, trim?) do
+    %SchemaEnum{underlying_type: u} = Schema.get(schema, fqn)
+    {[segment], value, n} = compact_field({:scalar, u}, nil, schema, ns, n, trim?)
+    {[segment], "#{fqn_to_module(fqn, ns)}.from_value(#{value})", n}
+  end
+
+  defp compact_field({:struct, fqn}, _entry, schema, ns, n, trim?),
+    do: compact_pattern(Schema.get(schema, fqn), schema, ns, n, trim?)
+
+  defp compact_field({:array, inner, _count} = type, entry, schema, ns, n, trim?) do
+    var = "v#{n}"
+    size = if trim?, do: read_size(type, schema), else: entry.size
+
+    expr =
+      case inner do
+        {:scalar, kind} ->
+          "Wire.vec_#{kind}(#{var})"
+
+        {:enum, fqn} ->
+          %SchemaEnum{underlying_type: u} = Schema.get(schema, fqn)
+          "Enum.map(Wire.vec_#{u}(#{var}), &#{fqn_to_module(fqn, ns)}.from_value/1)"
+
+        {:struct, fqn} ->
+          "#{fqn_to_module(fqn, ns)}.decode_vec(#{var})"
+      end
+
+    {["#{var}::binary-size(#{size})"], expr, n + 1}
+  end
+
+  # `:nan` / `:infinity` / `:neg_infinity` are how the decoder reports
+  # the IEEE 754 specials, and a `float` bit-syntax segment accepts
+  # none of them — so a struct holding one could be decoded but not
+  # encoded again. Float fields go through a per-width helper that
+  # writes the specials as their bit patterns. (The compact flavor
+  # uses the Wire module's `f32_bin/1` / `f64_bin/1` instead.)
+  defp float_helpers(s, schema) do
+    kinds = s |> float_kinds(schema) |> Enum.uniq() |> Enum.sort()
+
+    Enum.map_join(kinds, "", fn kind ->
+      {bits, nan, inf, neg_inf} =
+        case kind do
+          :f32 -> {32, "0x7FC00000", "0x7F800000", "0xFF800000"}
+          :f64 -> {64, "0x7FF8000000000000", "0x7FF0000000000000", "0xFFF0000000000000"}
+        end
+
+      """
+
+        defp __#{kind}__(:nan), do: <<#{nan}::little-#{bits}>>
+        defp __#{kind}__(:infinity), do: <<#{inf}::little-#{bits}>>
+        defp __#{kind}__(:neg_infinity), do: <<#{neg_inf}::little-#{bits}>>
+        defp __#{kind}__(value), do: <<value::little-float-#{bits}>>
+      """
+    end)
+  end
+
+  # Float kinds this struct's own encoder writes (direct fields and
+  # fixed arrays; nested structs encode themselves).
+  defp float_kinds(%SchemaStruct{fields: fields}, _schema) do
+    Enum.flat_map(fields, fn f ->
+      case f.type do
+        {:scalar, kind} when kind in [:f32, :f64] -> [kind]
+        {:array, {:scalar, kind}, _n} when kind in [:f32, :f64] -> [kind]
+        _ -> []
+      end
+    end)
   end
 
   defp build_json_funs(s, schema, ns) do
@@ -168,7 +364,7 @@ defmodule Flatbuf.Codegen.Struct do
     {sz * n, al}
   end
 
-  defp build_encode(s, schema, ns) do
+  defp build_encode(s, schema, ns, compact?) do
     # Build the binary in source-declared order using pure binary syntax.
     # Padding is emitted as a `0::size(N)` bit-spec — not a nested
     # binary literal, which Elixir parses as a `>>` operator soup.
@@ -177,7 +373,7 @@ defmodule Flatbuf.Codegen.Struct do
         f = entry.field
         pad = entry.offset - inferred_pos(s.layout, entry)
         pad_part = if pad > 0, do: "0::size(#{pad * 8})", else: ""
-        value_part = encode_field_part(f, schema, ns)
+        value_part = encode_field_part(f, schema, ns, compact?)
 
         case pad_part do
           "" -> value_part
@@ -217,20 +413,21 @@ defmodule Flatbuf.Codegen.Struct do
   # silently, and a struct encoder built from `<<v::little-16>>` parts
   # would otherwise corrupt data without a word. The throw is caught by
   # the enclosing table's generated `encode/1`.
-  defp encode_field_part(f, schema, ns) do
+  defp encode_field_part(f, schema, ns, compact?) do
     val = "Map.get(value, #{inspect(f.name)}, #{inspect(default_for(f.type))})"
 
     case f.type do
       {:scalar, :bool} ->
-        "(if #{checked(val, :bool, f.name)}, do: 1, else: 0)::8"
+        "(if #{checked(val, :bool, f.name, compact?)}, do: 1, else: 0)::8"
 
       {:scalar, kind} ->
-        "(#{checked(val, kind, f.name)})::#{scalar_bin_spec(kind)}"
+        scalar_part(checked(val, kind, f.name, compact?), kind, compact?)
 
       {:enum, fqn} ->
         %SchemaEnum{underlying_type: u} = Schema.get(schema, fqn)
         spec = scalar_bin_spec(u)
-        "(#{checked("#{fqn_to_module(fqn, ns)}.value(#{val})", check_kind(u), f.name)})::#{spec}"
+        value = "#{fqn_to_module(fqn, ns)}.value(#{val})"
+        "(#{checked(value, check_kind(u), f.name, compact?)})::#{spec}"
 
       {:struct, fqn} ->
         "(#{fqn_to_module(fqn, ns)}.encode(#{val}))::binary"
@@ -241,8 +438,24 @@ defmodule Flatbuf.Codegen.Struct do
     end
   end
 
-  defp checked(val_expr, kind, field_name),
+  defp checked(val_expr, kind, field_name, false),
     do: "Wire.check_scalar!(#{val_expr}, #{inspect(kind)}, #{inspect(field_name)})"
+
+  defp checked(val_expr, kind, field_name, true),
+    do: "Wire.check_#{kind}(#{val_expr}, #{inspect(field_name)})"
+
+  # One validated scalar as a bit-syntax segment. `:nan` / `:infinity`
+  # / `:neg_infinity` — this library's spelling of the IEEE 754
+  # specials, and what a decode returns for them — are not floats, so
+  # a float goes through the Wire helper that writes their bit
+  # patterns instead of a `float` segment.
+  defp scalar_part(checked, kind, compact?) when kind in [:f32, :f64] do
+    if compact?,
+      do: "(Wire.#{kind}_bin(#{checked}))::binary",
+      else: "(__#{kind}__(#{checked}))::binary"
+  end
+
+  defp scalar_part(checked, kind, _compact?), do: "(#{checked})::#{scalar_bin_spec(kind)}"
 
   # Enums with a bool underlying type carry 0/1 ints out of `value/1`.
   defp check_kind(:bool), do: :u8
@@ -252,13 +465,13 @@ defmodule Flatbuf.Codegen.Struct do
   # Fixed-size array helpers (one defp per array-typed struct field)
   # ----------------------------------------------------------------------
 
-  defp build_array_helpers(s, schema, ns) do
+  defp build_array_helpers(s, schema, ns, compact?) do
     s.layout
     |> Enum.filter(fn entry -> match?({:array, _, _}, entry.field.type) end)
-    |> Enum.map_join("\n", fn entry -> array_helper(entry.field, schema, ns) end)
+    |> Enum.map_join("\n", fn entry -> array_helper(entry.field, schema, ns, compact?) end)
   end
 
-  defp array_helper(f, schema, ns) do
+  defp array_helper(f, schema, ns, compact?) do
     {:array, inner, n} = f.type
     elem_default = inner_default(inner, schema)
 
@@ -267,7 +480,7 @@ defmodule Flatbuf.Codegen.Struct do
         list = Map.get(value, #{inspect(f.name)}, [])
         list = list ++ List.duplicate(#{inspect(elem_default)}, max(0, #{n} - length(list)))
         list = Enum.take(list, #{n})
-        for v <- list, into: <<>>, do: #{array_elem_bin(inner, "v", schema, f.name, ns)}
+        for v <- list, into: <<>>, do: #{array_elem_bin(inner, "v", schema, f.name, ns, compact?)}
       end
     """
   end
@@ -281,19 +494,20 @@ defmodule Flatbuf.Codegen.Struct do
     atom
   end
 
-  defp array_elem_bin({:scalar, :bool}, var, _, field_name, _ns),
-    do: "<<(if #{checked(var, :bool, field_name)}, do: 1, else: 0)::8>>"
+  defp array_elem_bin({:scalar, :bool}, var, _, field_name, _ns, compact?),
+    do: "<<(if #{checked(var, :bool, field_name, compact?)}, do: 1, else: 0)::8>>"
 
-  defp array_elem_bin({:scalar, kind}, var, _, field_name, _ns),
-    do: "<<(#{checked(var, kind, field_name)})::#{scalar_bin_spec(kind)}>>"
+  defp array_elem_bin({:scalar, kind}, var, _, field_name, _ns, compact?),
+    do: "<<#{scalar_part(checked(var, kind, field_name, compact?), kind, compact?)}>>"
 
-  defp array_elem_bin({:enum, fqn}, var, schema, field_name, ns) do
+  defp array_elem_bin({:enum, fqn}, var, schema, field_name, ns, compact?) do
     %SchemaEnum{underlying_type: u} = Schema.get(schema, fqn)
+    value = "#{fqn_to_module(fqn, ns)}.value(#{var})"
 
-    "<<(#{checked("#{fqn_to_module(fqn, ns)}.value(#{var})", check_kind(u), field_name)})::#{scalar_bin_spec(u)}>>"
+    "<<(#{checked(value, check_kind(u), field_name, compact?)})::#{scalar_bin_spec(u)}>>"
   end
 
-  defp array_elem_bin({:struct, fqn}, var, _, _field_name, ns),
+  defp array_elem_bin({:struct, fqn}, var, _, _field_name, ns, _compact?),
     do: "#{fqn_to_module(fqn, ns)}.encode(#{var})"
 
   # ----------------------------------------------------------------------

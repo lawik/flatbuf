@@ -38,7 +38,7 @@ defmodule Flatbuf.VerifierPathTest do
   CodegenCompiler.compile_source!(@path_schema, wire_module: @path_wire)
 
   defp put_u32(bin, pos, v) do
-    <<head::binary-size(pos), _::little-32, tail::binary>> = bin
+    <<head::binary-size(^pos), _::little-32, tail::binary>> = bin
     <<head::binary, v::little-32, tail::binary>>
   end
 

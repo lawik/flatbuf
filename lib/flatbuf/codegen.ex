@@ -29,7 +29,8 @@ defmodule Flatbuf.Codegen do
           accessors: boolean(),
           moduledoc: boolean(),
           single_module: module() | nil,
-          roots: [String.t()] | nil
+          roots: [String.t()] | nil,
+          exclude: [String.t()] | nil
         ]
 
   @type artifact :: {module(), String.t()}
@@ -41,12 +42,14 @@ defmodule Flatbuf.Codegen do
       would be emitted under the same Elixir name (a module name with
       `:namespace`, a function-name stem with `:single_module`).
     * `{:unknown_root, name}` — a `:roots` entry names no table.
+    * `{:unknown_exclude, name}` — an `:exclude` entry names no table.
     * `{:invalid_option, message}` — an option combination that makes
       no sense (e.g. niceties in single-module mode).
   """
   @type error ::
           {:name_collision, String.t(), [String.t()]}
           | {:unknown_root, String.t()}
+          | {:unknown_exclude, String.t()}
           | {:invalid_option, String.t()}
 
   @doc """
@@ -95,6 +98,12 @@ defmodule Flatbuf.Codegen do
       names (short or fully qualified) to expose as public
       `decode_*`/`encode_*`/`verify_*` entry points. Everything not
       reachable from them is left out. Default: every table.
+    * `:exclude` (optional, single-module mode only) — list of table
+      names (short or fully qualified) to leave out, together with
+      everything only they reach. A union member of an excluded table
+      decodes to `{:error, {:excluded_union_member, variant}}` and is
+      the same error on encode. A table that a kept table's field
+      refers to directly cannot be excluded.
 
   Helpers that no generated code needs under the chosen options — the
   verifier primitives, the FNV hashes backing the `(hash: …)`
@@ -127,13 +136,20 @@ defmodule Flatbuf.Codegen do
       nil ->
         ns = Keyword.get(opts, :namespace)
 
-        if Keyword.get(opts, :roots) do
-          {:error,
-           {:invalid_option, "roots only apply to single-module output (set :single_module)"}}
-        else
-          schemas
-          |> all_type_names()
-          |> first_collision(&Naming.module_name(&1, ns))
+        cond do
+          Keyword.get(opts, :roots) ->
+            {:error,
+             {:invalid_option, "roots only apply to single-module output (set :single_module)"}}
+
+          Keyword.get(opts, :exclude) not in [nil, []] ->
+            {:error,
+             {:invalid_option,
+              "exclude only applies to single-module output (set :single_module)"}}
+
+          true ->
+            schemas
+            |> all_type_names()
+            |> first_collision(&Naming.module_name(&1, ns))
         end
 
       _module ->
@@ -153,6 +169,9 @@ defmodule Flatbuf.Codegen do
 
   def format_error({:unknown_root, name}),
     do: "root #{inspect(name)} does not name a table in the given schemas"
+
+  def format_error({:unknown_exclude, name}),
+    do: "exclude #{inspect(name)} does not name a table in the given schemas"
 
   def format_error({:invalid_option, message}), do: message
 

@@ -76,7 +76,7 @@ defmodule Flatbuf.VerifierFuzzTest do
     bin = seed_buffer()
 
     Enum.each(0..(byte_size(bin) - 1), fn pos ->
-      <<head::binary-size(pos), b, tail::binary>> = bin
+      <<head::binary-size(^pos), b, tail::binary>> = bin
       mutated = <<head::binary, Bitwise.bxor(b, 0xFF), tail::binary>>
       result = safe_verify(mutated)
 
@@ -97,7 +97,7 @@ defmodule Flatbuf.VerifierFuzzTest do
     big_len = <<0xFE, 0xFF, 0xFF, 0xFF>>
 
     Enum.each(0..(byte_size(bin) - 4)//4, fn pos ->
-      <<head::binary-size(pos), _::binary-size(4), tail::binary>> = bin
+      <<head::binary-size(^pos), _::binary-size(4), tail::binary>> = bin
       mutated = <<head::binary, big_len::binary, tail::binary>>
       result = safe_verify(mutated)
 

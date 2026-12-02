@@ -78,6 +78,8 @@
     "fqns",
     "heredocs",
     "prewalk",
+    "prewalker",
+    "keysort",
     "subtables"
   ]
 }

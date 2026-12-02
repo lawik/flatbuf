@@ -16,19 +16,39 @@ defmodule Flatbuf.Codegen.SingleModule do
 
   ## How it is built
 
-  The output is *derived from* the regular multi-module generators
-  rather than written by a second set of templates: every type module
-  and the Wire helper are generated as usual, parsed, and rewritten —
-  definitions and cross-module calls are renamed to module-local
-  functions, `%__MODULE__{}` literals become bare maps, and the Wire
-  helpers are folded in as private `wire_*` functions. Encoding,
-  decoding, defaults, and unknown enum/union handling are therefore
-  the same code as in the multi-module output by construction.
+  The output is *derived from* the regular generators rather than
+  written by a second set of templates: every type module is
+  generated, parsed, and rewritten — definitions and cross-module calls
+  are renamed to module-local functions, `%__MODULE__{}` literals
+  become bare maps, and the wire helpers are folded in as private
+  `wire_*` functions.
+
+  The generators run in their *compact* flavor for this (`compact:
+  true`), which keeps the wire format and the semantics — the same
+  bytes are written, the same values decoded, the same inputs rejected
+  — but lays the code out for a module in which everything is private:
+
+    * a table decoder locates its vtable once and reads every field
+      inline, instead of calling a reader per field;
+    * vectors of scalars and structs are read and written whole;
+    * the decode budget is an integer threaded through the decoders
+      (they return `{value, budget}`) instead of an `:atomics` counter;
+    * the wire helpers come from `Flatbuf.Codegen.CompactWire`: one
+      small function per scalar kind instead of helpers dispatching on
+      a kind atom.
+
+  The differential tests (`Flatbuf.SingleModuleTest`) hold the two
+  outputs against each other on generated values and on corrupted
+  buffers.
 
   A reachability pass then drops every private function no public
-  entry point can reach, so the module contains nothing the chosen
-  options (`:json`, `:verify`, `:roots`) leave unused — and compiles
-  without unused-function warnings.
+  entry point can reach, so the module contains nothing the schemas
+  and the chosen options (`:json`, `:verify`, `:roots`, `:exclude`)
+  leave unused — it compiles without unused-function warnings and has
+  no clause dialyzer can prove dead. Finally the per-table decoders
+  and builders, which would otherwise be two private functions per
+  table, are merged into `table__decode_at/5` and `table__build/3`
+  with one clause per table (see `merge_table_codecs/2`).
 
   ## Naming
 
@@ -46,7 +66,8 @@ defmodule Flatbuf.Codegen.SingleModule do
     * builder: `new_builder/0` and `finish/2,3` for use with the
       `build_<type>/2` functions.
 
-  Everything else is private. Two schema types whose short names map
+  Everything else is private, and private names are an implementation
+  detail that changes between versions. Two schema types whose short names map
   to the same `<type>` are rejected with a `:name_collision` error.
   """
 
@@ -120,9 +141,119 @@ defmodule Flatbuf.Codegen.SingleModule do
     with :ok <- validate_niceties(Keyword.get(opts, :niceties, [])),
          :ok <- Codegen.first_collision(Enum.map(types, & &1.fqn), &stem/1),
          :ok <- Codegen.first_collision(Enum.map(types, & &1.fqn), &camel/1),
-         {:ok, _roots} <- resolve_roots(types, Keyword.get(opts, :roots)) do
+         {:ok, _selection} <- select(schemas, types, opts) do
       public_name_collision(types)
     end
+  end
+
+  # ---------------------------------------------------------------------
+  # Roots, exclusions, and the set of types that end up in the module
+  # ---------------------------------------------------------------------
+
+  # `{:ok, %{roots: [fqn], excluded: [fqn], keep: %{fqn => true}}}`:
+  # the tables with public entry points, the tables left out on
+  # request, and every type that is emitted at all (a map used as a
+  # set: a `MapSet` threaded through the recursive walk trips
+  # dialyzer's opaqueness checks).
+  #
+  # Without `:roots`, every table that is not excluded is a root and
+  # types no table refers to (a standalone enum) are kept; with
+  # `:roots`, only what the roots reach is. An excluded table may be
+  # the member of a union — that member becomes an error — but not the
+  # type of a field: there is nothing sensible to decode such a field
+  # to.
+  defp select(schemas, types, opts) do
+    records = records(schemas)
+
+    with {:ok, roots} <- resolve_tables(types, Keyword.get(opts, :roots), :unknown_root),
+         {:ok, excluded} <-
+           resolve_tables(types, Keyword.get(opts, :exclude) || [], :unknown_exclude),
+         :ok <- check_excluded_roots(roots, excluded) do
+      all_tables = for %{kind: :table} = t <- types, do: t.fqn
+      roots = (roots || all_tables) -- excluded
+      keep = reach(roots, records, excluded, %{})
+
+      keep =
+        if Keyword.get(opts, :roots) do
+          keep
+        else
+          from_tables = reach(all_tables, records, [], %{})
+
+          for %{fqn: fqn} <- types, not is_map_key(from_tables, fqn), into: keep do
+            {fqn, true}
+          end
+        end
+
+      case direct_reference(keep, records, excluded) do
+        nil ->
+          {:ok, %{roots: roots, excluded: excluded, keep: keep}}
+
+        {table, field, fqn} ->
+          {:error,
+           {:invalid_option,
+            "cannot exclude #{fqn}: field #{field} of #{table} refers to it directly. " <>
+              "Only tables that are reached through a union (or not at all) can be excluded."}}
+      end
+    end
+  end
+
+  defp check_excluded_roots(nil, _excluded), do: :ok
+
+  defp check_excluded_roots(roots, excluded) do
+    case Enum.find(roots, &(&1 in excluded)) do
+      nil -> :ok
+      fqn -> {:error, {:invalid_option, "#{fqn} is both a root and excluded"}}
+    end
+  end
+
+  # fqn => type record across the schemas, first declaration wins.
+  defp records(schemas) do
+    for schema <- Enum.reverse(schemas), {fqn, record} <- schema.types, into: %{} do
+      {fqn, record}
+    end
+  end
+
+  defp reach([], _records, _excluded, seen), do: seen
+
+  defp reach([fqn | rest], records, excluded, seen) do
+    if is_map_key(seen, fqn) or fqn in excluded do
+      reach(rest, records, excluded, seen)
+    else
+      refs = references(Map.fetch!(records, fqn))
+      reach(refs ++ rest, records, excluded, Map.put(seen, fqn, true))
+    end
+  end
+
+  # The FQNs a type's definition mentions.
+  defp references(%Table{fields: fields}), do: Enum.flat_map(fields, &type_refs(&1.type))
+  defp references(%SchemaStruct{fields: fields}), do: Enum.flat_map(fields, &type_refs(&1.type))
+  defp references(%SchemaEnum{}), do: []
+
+  defp references(%Union{variants: variants}),
+    do: Enum.flat_map(variants, fn {_name, type, _disc} -> type_refs(type) end)
+
+  defp type_refs({:vector, inner}), do: type_refs(inner)
+  defp type_refs({:array, inner, _count}), do: type_refs(inner)
+  defp type_refs({kind, fqn}) when kind in [:table, :struct, :enum, :union], do: [fqn]
+  defp type_refs(_scalar_or_string), do: []
+
+  # The first table field among the kept types whose type is an
+  # excluded table, as `{table_fqn, field_name, excluded_fqn}`.
+  defp direct_reference(keep, records, excluded) do
+    Enum.find_value(Enum.sort(Map.keys(keep)), fn fqn ->
+      case Map.fetch!(records, fqn) do
+        %Table{fields: fields} ->
+          Enum.find_value(fields, fn field ->
+            case type_refs(field.type) do
+              [ref] -> if ref in excluded, do: {fqn, field.name, ref}
+              [] -> nil
+            end
+          end)
+
+        _other ->
+          nil
+      end
+    end)
   end
 
   defp validate_niceties([]), do: :ok
@@ -167,7 +298,7 @@ defmodule Flatbuf.Codegen.SingleModule do
   @spec generate([Schema.t()], module(), keyword()) :: {module(), String.t()}
   def generate(schemas, module, opts) when is_atom(module) do
     types = type_index(schemas)
-    {:ok, roots} = resolve_roots(types, Keyword.get(opts, :roots))
+    {:ok, %{roots: roots, excluded: excluded, keep: keep}} = select(schemas, types, opts)
 
     type_opts = [
       wire_module: @wire_module,
@@ -176,7 +307,9 @@ defmodule Flatbuf.Codegen.SingleModule do
       json: Keyword.get(opts, :json, true),
       verify: Keyword.get(opts, :verify, true),
       accessors: false,
-      moduledoc: false
+      moduledoc: false,
+      compact: true,
+      exclude: excluded
     ]
 
     by_module = Map.new(types, &{&1.module, &1})
@@ -185,10 +318,11 @@ defmodule Flatbuf.Codegen.SingleModule do
       schemas
       |> Codegen.generate_types(type_opts)
       |> Enum.map(fn {mod, source} -> {Map.fetch!(by_module, mod), source} end)
+      |> Enum.filter(fn {type, _source} -> is_map_key(keep, type.fqn) end)
       |> Kernel.++([
         {%{kind: :extra, stem: nil, fqn: nil, module: nil}, @extra_source},
         {%{kind: :wire, stem: nil, fqn: nil, module: @wire_module},
-         @wire_module |> Codegen.Wire.generate(moduledoc: false) |> elem(1)}
+         @wire_module |> Codegen.CompactWire.generate(verify: type_opts[:verify]) |> elem(1)}
       ])
       |> Enum.map(fn {type, source} -> {type, module_forms(source)} end)
 
@@ -211,19 +345,22 @@ defmodule Flatbuf.Codegen.SingleModule do
 
     live_owners = for {:fun, fun} <- kept, into: MapSet.new(), do: fun.owner
 
-    body =
+    {kept, tags} =
       kept
       |> Enum.reject(fn
         {:type, owner, _ast} -> not MapSet.member?(live_owners, owner)
         _ -> false
       end)
-      |> Enum.map_join("\n\n", &render_item/1)
+      |> merge_table_codecs(types)
+
+    body = Enum.map_join(kept, "\n\n", &render_item/1)
 
     source = """
     defmodule #{inspect(module)} do
       #{Codegen.moduledoc(opts, moduledoc_text(types, live_owners))}
 
     #{header(kept)}
+    #{tag_attributes(tags)}
     #{body}
     end
     """
@@ -307,13 +444,13 @@ defmodule Flatbuf.Codegen.SingleModule do
   # distinct stems but camelize to the same module.
   defp camel(fqn), do: fqn |> String.split(".") |> List.last() |> Macro.camelize()
 
-  # `nil` roots means every table is a root.
-  defp resolve_roots(types, nil), do: {:ok, for(%{kind: :table} = t <- types, do: t.fqn)}
+  # Table names (short or fully qualified) to FQNs; `nil` stays `nil`.
+  defp resolve_tables(_types, nil, _error), do: {:ok, nil}
 
-  defp resolve_roots(types, roots) when is_list(roots) do
-    Enum.reduce_while(roots, {:ok, []}, fn name, {:ok, acc} ->
+  defp resolve_tables(types, names, error) when is_list(names) do
+    Enum.reduce_while(names, {:ok, []}, fn name, {:ok, acc} ->
       case Enum.find(types, &(&1.kind == :table and name in [&1.fqn, &1.short_name])) do
-        nil -> {:halt, {:error, {:unknown_root, name}}}
+        nil -> {:halt, {:error, {error, name}}}
         type -> {:cont, {:ok, [type.fqn | acc]}}
       end
     end)
@@ -415,6 +552,7 @@ defmodule Flatbuf.Codegen.SingleModule do
 
             fun = %{
               key: {Map.fetch!(renames, name), arity},
+              source: {type.kind, name, arity},
               min_arity: arity - defaults,
               owner: type.fqn,
               public?: public?,
@@ -533,6 +671,11 @@ defmodule Flatbuf.Codegen.SingleModule do
 
       {:%, _, [{:__aliases__, _, [:Builder]}, map]} ->
         map
+
+      # `%Some.Struct{…}` naming one of the folded-in types (a nested
+      # struct built inline) → `%{…}`.
+      {:%, _, [{:__aliases__, _, parts}, map]} = node ->
+        if is_map_key(env.by_module, Module.concat(parts)), do: map, else: node
 
       {{:., _, [{:__aliases__, _, parts}, fun]}, m, args} = node when is_list(args) ->
         case remote_name(parts, fun, env) do
@@ -713,6 +856,127 @@ defmodule Flatbuf.Codegen.SingleModule do
 
   defp literal({:__block__, _, [value]}), do: value
   defp literal(value), do: value
+
+  # ---------------------------------------------------------------------
+  # Merging the per-table codecs
+  # ---------------------------------------------------------------------
+
+  # Every table has a private `<type>__decode_at/4` and (unless it is
+  # a root, whose `build_<type>/2` is public) a `<type>__build/2`,
+  # plus `decode_vec` / `build_vec` when it appears in a vector. In a
+  # schema set with dozens of tables those names are a large share of
+  # the module's atoms and of its function table, so each family is
+  # folded into ONE function whose first argument selects the table:
+  #
+  #     defp table__decode_at(@tag_field, buf, pos, depth, budget) do
+  #
+  # The tags are small consecutive integers behind module attributes,
+  # which the VM dispatches on with a jump table. Returns the items
+  # (merged functions at the end) and the `[{attribute, integer}]` tags.
+  @mergeable [{:decode_at, 4}, {:build, 2}, {:decode_vec, 6}, {:build_vec, 3}]
+
+  defp merge_table_codecs(items, types) do
+    captured = captured_funs(items)
+
+    Enum.reduce(@mergeable, {items, []}, fn {name, arity}, {items, tags} ->
+      members =
+        for {:fun, %{source: {:table, ^name, ^arity}, public?: false} = fun} <- items,
+            Enum.all?(fun.clauses, &match?({:defp, _, _}, &1)),
+            not MapSet.member?(captured, fun.key),
+            do: fun
+
+      case members do
+        [_, _ | _] -> merge(items, tags, members, :"table__#{name}", types)
+        _ -> {items, tags}
+      end
+    end)
+  end
+
+  defp merge(items, tags, members, merged_name, types) do
+    stems = Map.new(types, &{&1.fqn, &1.stem})
+
+    tag_of =
+      Map.new(members, fn fun -> {fun.key, :"tag_#{Map.fetch!(stems, fun.owner)}"} end)
+
+    known = Map.new(tags)
+
+    new_tags =
+      tag_of
+      |> Map.values()
+      |> Enum.reject(&is_map_key(known, &1))
+      |> Enum.sort()
+      |> Enum.with_index(map_size(known) + 1)
+
+    {_name, arity} = hd(members).key
+
+    retarget = fn form ->
+      Macro.prewalk(form, fn
+        {name, meta, args} = node when is_atom(name) and is_list(args) ->
+          case Map.fetch(tag_of, {name, length(args)}) do
+            {:ok, tag} -> {merged_name, meta, [tag_ref(tag) | args]}
+            :error -> node
+          end
+
+        node ->
+          node
+      end)
+    end
+
+    {merged, rest} =
+      Enum.split_with(items, fn
+        {:fun, fun} -> is_map_key(tag_of, fun.key)
+        _ -> false
+      end)
+
+    rest =
+      Enum.map(rest, fn
+        {:fun, fun} ->
+          {:fun,
+           %{fun | attrs: Enum.map(fun.attrs, retarget), clauses: Enum.map(fun.clauses, retarget)}}
+
+        item ->
+          item
+      end)
+
+    # A clause head is call-shaped, so the same rewrite that retargets
+    # the call sites turns each definition into its clause of the
+    # merged function.
+    clauses = for {:fun, fun} <- merged, clause <- fun.clauses, do: retarget.(clause)
+
+    fun = %{
+      key: {merged_name, arity + 1},
+      source: nil,
+      min_arity: arity + 1,
+      owner: nil,
+      public?: false,
+      inline?: false,
+      attrs: [],
+      clauses: clauses
+    }
+
+    {rest ++ [{:fun, fun}], tags ++ new_tags}
+  end
+
+  defp tag_ref(tag), do: {:@, [], [{tag, [], nil}]}
+
+  # `{name, arity}` of every local function some form captures
+  # (`&name/arity`); those keep their own definition.
+  defp captured_funs(items) do
+    for {:fun, fun} <- items,
+        form <- fun.attrs ++ fun.clauses,
+        {:&, _, [{:/, _, [{name, _, ctx}, arity]}]} <- Macro.prewalker(form),
+        is_atom(name) and is_atom(ctx),
+        into: MapSet.new() do
+      {name, literal(arity)}
+    end
+  end
+
+  defp tag_attributes([]), do: ""
+
+  defp tag_attributes(tags) do
+    "  # Selectors for the per-table clauses of the merged `table__*` functions.\n" <>
+      Enum.map_join(tags, "\n", fn {name, value} -> "  @#{name} #{value}" end) <> "\n"
+  end
 
   # ---------------------------------------------------------------------
   # Rendering

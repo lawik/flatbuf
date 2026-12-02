@@ -71,7 +71,7 @@ defmodule Flatbuf.VerifierBoundsTest do
   end
 
   defp put_u16(bin, pos, v) do
-    <<head::binary-size(pos), _::little-16, tail::binary>> = bin
+    <<head::binary-size(^pos), _::little-16, tail::binary>> = bin
     <<head::binary, v::little-16, tail::binary>>
   end
 

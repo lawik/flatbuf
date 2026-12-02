@@ -149,6 +149,28 @@ defmodule Flatbuf.GenFlagsTest do
     end
   end
 
+  # Every helper in the single module is private, so dialyzer checks
+  # each against the calls the schema actually makes: a clause for a
+  # scalar kind, hash, or error shape this schema never produces is
+  # reported as dead in the consumer's build. Each schema below uses a
+  # different subset of the features.
+  describe "single-module output is dialyzer-clean" do
+    for name <- [:plain, :monster, :sink, :unions, :structs, :empty] do
+      @tag :dialyzer
+      @tag timeout: 600_000
+      test "#{name}, everything on" do
+        assert Flatbuf.Test.Dialyzer.warnings(single(unquote(name), [])) == []
+      end
+    end
+
+    @tag :dialyzer
+    @tag timeout: 600_000
+    test "the smallest configuration" do
+      flags = [json: false, verify: false, moduledoc: false]
+      assert Flatbuf.Test.Dialyzer.warnings(single(:monster, flags)) == []
+    end
+  end
+
   describe "json: false" do
     test "drops the JSON API and its helpers" do
       for artifacts <- [multi(:monster, json: false), single(:monster, json: false)] do
@@ -191,7 +213,10 @@ defmodule Flatbuf.GenFlagsTest do
       refute source(multi(:plain, [])) =~ "maybe_hash"
       refute source(multi(:arrow, json: false)) =~ "fnv"
 
-      assert source(single(:monster, [])) =~ "defp wire_fnv1a_32("
+      # The single module gets one helper per algorithm in use.
+      monster = source(single(:monster, []))
+      assert monster =~ "defp wire_maybe_fnv1a_32("
+      refute monster =~ "fnv1_64"
       refute source(single(:plain, [])) =~ "fnv"
     end
 

@@ -11,7 +11,8 @@ defmodule Mix.Tasks.Flatbuf.Gen.Check do
                                           [--niceties LIST]
                                           [--no-json] [--no-verify] [--no-accessors]
                                           [--no-moduledoc]
-                                          [--single-module NAME [--root TABLE ...]]
+                                          [--single-module NAME [--root TABLE ...]
+                                                                [--exclude TABLE ...]]
 
   Designed for CI: drop it after the tests step, and a forgotten
   regenerate-after-schema-edit gets caught before merge.

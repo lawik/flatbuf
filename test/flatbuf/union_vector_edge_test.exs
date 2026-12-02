@@ -61,12 +61,12 @@ defmodule Flatbuf.UnionVectorEdgeTest do
   end
 
   defp put_u32(bin, pos, v) do
-    <<head::binary-size(pos), _::little-32, tail::binary>> = bin
+    <<head::binary-size(^pos), _::little-32, tail::binary>> = bin
     <<head::binary, v::little-32, tail::binary>>
   end
 
   defp put_u16(bin, pos, v) do
-    <<head::binary-size(pos), _::little-16, tail::binary>> = bin
+    <<head::binary-size(^pos), _::little-16, tail::binary>> = bin
     <<head::binary, v::little-16, tail::binary>>
   end
 

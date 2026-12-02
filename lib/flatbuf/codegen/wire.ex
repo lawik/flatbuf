@@ -248,13 +248,13 @@ defmodule Flatbuf.Codegen.Wire do
     # integer or the source string; `maybe_hash/2` dispatches.
     # ---------------------------------------------------------------------
 
-    @doc "Pass-through for already-hashed integers; hash binaries with `alg`."
+    @doc """
+    Hash binaries with `alg`; anything else passes through (an
+    already-hashed integer, `nil`, or a wrong-typed value for the
+    scalar check that follows to reject).
+    """
     def maybe_hash(value, alg) do
-      cond do
-        is_nil(value) -> nil
-        is_integer(value) -> value
-        is_binary(value) -> hash(value, alg)
-      end
+      if is_binary(value), do: hash(value, alg), else: value
     end
 
     defp hash(s, :fnv1_32), do: fnv1_32(s)
@@ -960,6 +960,15 @@ defmodule Flatbuf.Codegen.Wire do
             end)
 
   @optional_sections ~w(hash search verify)a
+
+  @doc false
+  # The template text of every section called `name`, for the compact
+  # flavor (`Flatbuf.Codegen.CompactWire`), which shares the limits and
+  # verifier sections with this module.
+  @spec section(String.t()) :: String.t()
+  def section(name) when is_binary(name) do
+    for {^name, text} <- @sections, into: "", do: text
+  end
 
   @doc """
   Generate the wire helper module source.
