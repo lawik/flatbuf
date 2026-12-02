@@ -28,19 +28,27 @@ defmodule Flatbuf.Codegen.Union do
     module_name = fqn_to_module(u.name, ns)
     module_atom = Module.concat([module_name])
 
+    json? = Keyword.get(opts, :json, true)
+    verify? = Keyword.get(opts, :verify, true)
+    accessors? = Keyword.get(opts, :accessors, true)
+
     type_spec = build_type_spec(u, schema, ns)
     disc_clauses = build_disc_clauses(u)
     atom_clauses = build_atom_clauses(u)
     decode_clauses = build_decode_clauses(u, schema, ns)
     build_clauses = build_build_clauses(u, schema, ns)
-    to_json_clauses = build_to_json_clauses(u, ns)
-    from_json_clauses = build_from_json_clauses(u, ns)
-    verify_clauses = build_verify_clauses(u, ns)
+    json_funs = if json?, do: build_json_funs(u, ns), else: ""
+    verify_funs = if verify?, do: build_verify_funs(u, schema, ns), else: ""
 
-    # Every variant's `__verify_variant__/4` clause threads the error
-    # path through `Wire.verify_path/2`, so any union with variants
-    # needs the Wire alias. Only a (degenerate) empty union skips it.
-    needs_wire? = u.variants != []
+    # The Wire alias is needed by string variants (decode + build),
+    # struct variants (build), the public `decode_variant/3` wrapper,
+    # and every `__verify_variant__/5` clause (error-path threading).
+    # A union of only table variants generated without those would
+    # otherwise carry an unused alias.
+    needs_wire? =
+      u.variants != [] and
+        (accessors? or verify? or
+           Enum.any?(u.variants, fn {_name, type, _disc} -> not match?({:table, _}, type) end))
 
     wire_alias = if needs_wire?, do: "  alias #{inspect(wire_module)}, as: Wire\n", else: ""
 
@@ -52,9 +60,33 @@ defmodule Flatbuf.Codegen.Union do
         do: "integer()",
         else: "non_neg_integer()"
 
+    # `Wire.with_limits/3` lives in the Wire module, so the convenience
+    # wrapper is only emitted when the union aliases it.
+    decode_wrapper =
+      if accessors? and needs_wire? do
+        """
+
+          @doc \"\"\"
+          Decode a union value at `abs_pos`, given its discriminator. The
+          `abs_pos` is the absolute target of the uoffset_t the table field
+          stored — i.e. for a table variant, the table position; for a
+          string variant, the start of the u32 length; for a struct variant,
+          the start of the inline struct bytes.
+
+          Applies the default decode limits (see the table `decode/2`) and
+          raises `ArgumentError` when one is exceeded.
+          \"\"\"
+          def decode_variant(buf, disc, abs_pos) do
+            Wire.with_limits(buf, [], &decode_variant(buf, disc, abs_pos, &1, &2))
+          end
+        """
+      else
+        ""
+      end
+
     source = """
     defmodule #{module_name} do
-      @moduledoc "Generated from FlatBuffers union #{u.name}. Do not edit."
+      #{Flatbuf.Codegen.moduledoc(opts, "Generated from FlatBuffers union #{u.name}. Do not edit.")}
 
     #{wire_alias}
       @type t :: #{type_spec}
@@ -67,23 +99,28 @@ defmodule Flatbuf.Codegen.Union do
       @spec variant_atom(#{disc_t}) :: atom() | nil
       def variant_atom(0), do: :NONE
     #{atom_clauses}  def variant_atom(_), do: nil
-
-      @doc \"\"\"
-      Decode a union value at `abs_pos`, given its discriminator. The
-      `abs_pos` is the absolute target of the uoffset_t the table field
-      stored — i.e. for a table variant, the table position; for a
-      string variant, the start of the u32 length; for a struct variant,
-      the start of the inline struct bytes.
-      \"\"\"
-      def decode_variant(_buf, 0, _abs_pos), do: nil
-    #{decode_clauses}  def decode_variant(_buf, disc, _abs_pos), do: {:unknown_variant, disc}
+    #{decode_wrapper}
+      @doc false
+      def decode_variant(_buf, 0, _abs_pos, _depth, _budget), do: nil
+    #{decode_clauses}  def decode_variant(_buf, disc, _abs_pos, _depth, _budget), do: {:unknown_variant, disc}
 
       @doc \"\"\"
       Build a variant value into the builder. Returns `{builder, addr}`.
       For `:NONE`, returns `{builder, nil}`.
       \"\"\"
       def build_variant(b, :NONE, _value), do: {b, nil}
-    #{build_clauses}
+    #{build_clauses}#{json_funs}#{verify_funs}end
+    """
+
+    {module_atom, source}
+  end
+
+  defp build_json_funs(u, ns) do
+    to_json_clauses = build_to_json_clauses(u, ns)
+    from_json_clauses = build_from_json_clauses(u, ns)
+
+    """
+
       # JSON helpers — used by table codegen for the paired `_type` and
       # value keys flatc emits.
 
@@ -102,13 +139,18 @@ defmodule Flatbuf.Codegen.Union do
       def __from_json__(nil, _value), do: nil
       def __from_json__("NONE", _value), do: nil
     #{from_json_clauses}
-      @doc false
-      def __verify_variant__(_buf, 0, _abs_pos, _depth), do: :ok
-    #{verify_clauses}  def __verify_variant__(_buf, disc, _abs_pos, _depth), do: {:error, {:unknown_union_variant, disc}, []}
-    end
+    """
+  end
+
+  defp build_verify_funs(u, schema, ns) do
+    verify_clauses = build_verify_clauses(u, schema, ns)
+
     """
 
-    {module_atom, source}
+      @doc false
+      def __verify_variant__(_buf, 0, _abs_pos, _depth, _budget), do: :ok
+    #{verify_clauses}  def __verify_variant__(_buf, disc, _abs_pos, _depth, _budget), do: {:error, {:unknown_union_variant, disc}, []}
+    """
   end
 
   defp build_type_spec(u, _schema, ns) do
@@ -149,19 +191,22 @@ defmodule Flatbuf.Codegen.Union do
     u.variants
     |> dedup_by_disc()
     |> Enum.map_join("", fn {name, type, disc} ->
-      body =
+      # Only table variants consume the decode limits.
+      {body, limit_params} =
         case type do
           {:table, fqn} ->
-            "{#{inspect(name)}, #{fqn_to_module(fqn, ns)}.decode_at(buf, abs_pos)}"
+            {"{#{inspect(name)}, #{fqn_to_module(fqn, ns)}.decode_at(buf, abs_pos, depth, budget)}",
+             "depth, budget"}
 
           {:struct, fqn} ->
-            "{#{inspect(name)}, #{fqn_to_module(fqn, ns)}.decode_at(buf, abs_pos)}"
+            {"{#{inspect(name)}, #{fqn_to_module(fqn, ns)}.decode_at(buf, abs_pos)}",
+             "_depth, _budget"}
 
           :string ->
-            "{#{inspect(name)}, Wire.read_string_at(buf, abs_pos)}"
+            {"{#{inspect(name)}, Wire.read_string_at(buf, abs_pos)}", "_depth, _budget"}
         end
 
-      "  def decode_variant(buf, #{disc}, abs_pos), do: #{body}\n"
+      "  def decode_variant(buf, #{disc}, abs_pos, #{limit_params}), do: #{body}\n"
     end)
   end
 
@@ -218,7 +263,7 @@ defmodule Flatbuf.Codegen.Union do
     end)
   end
 
-  defp build_verify_clauses(u, ns) do
+  defp build_verify_clauses(u, schema, ns) do
     u.variants
     |> dedup_by_disc()
     |> Enum.map_join("", fn {name, type, disc} ->
@@ -227,20 +272,21 @@ defmodule Flatbuf.Codegen.Union do
       # to keep the compiler quiet. Every clause wraps its result in
       # `Wire.verify_path/2` so the error path gains the variant atom;
       # the calling table prepends the field name on top.
-      {expr, depth_param} =
+      {expr, limit_params} =
         case type do
           {:table, fqn} ->
-            {"#{fqn_to_module(fqn, ns)}.__verify_at__(buf, abs_pos, depth)", "depth"}
+            {"#{fqn_to_module(fqn, ns)}.__verify_at__(buf, abs_pos, depth, budget)",
+             "depth, budget"}
 
           {:struct, fqn} ->
-            {"Wire.verify_bounds(buf, abs_pos, #{fqn_to_module(fqn, ns)}.__flatbuf__(:struct_size))",
-             "_depth"}
+            %SchemaStruct{size: size} = Schema.get(schema, fqn)
+            {"Wire.verify_bounds(buf, abs_pos, #{size})", "_depth, _budget"}
 
           :string ->
-            {"Wire.verify_string_at(buf, abs_pos)", "_depth"}
+            {"Wire.verify_string_at(buf, abs_pos)", "_depth, _budget"}
         end
 
-      "  def __verify_variant__(buf, #{disc}, abs_pos, #{depth_param}), " <>
+      "  def __verify_variant__(buf, #{disc}, abs_pos, #{limit_params}), " <>
         "do: Wire.verify_path(#{expr}, #{inspect(name)})\n"
     end)
   end

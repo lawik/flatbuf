@@ -28,24 +28,30 @@ defmodule Flatbuf do
     * `:namespace` — root-namespace override (see `Flatbuf.Codegen`).
     * `:niceties` — list of nicety atoms (`:behaviour`, `:jason`).
     * `:include` — extra directories to search for `include` files.
+    * `:json`, `:verify`, `:accessors`, `:moduledoc` — booleans
+      (default `true`) that trim the generated code; see
+      `Flatbuf.Codegen.generate_all/2`.
+    * `:single_module` — module name (atom or string) selecting the
+      single-module, map-based output.
+    * `:roots` — with `:single_module`, the tables to expose as entry
+      points.
 
+  Returns `{:error, reason}` for resolver errors and for option /
+  naming problems (`t:Flatbuf.Codegen.error/0`).
   """
   alias Flatbuf.Codegen
+  alias Flatbuf.Gen
   alias Flatbuf.Schema.Resolver
 
   @spec generate_from_path(Path.t(), keyword()) ::
           {:ok, [{module(), String.t()}]} | {:error, term()}
   def generate_from_path(path, opts \\ []) do
     resolve_opts = [include_paths: Keyword.get(opts, :include, [])]
+    codegen_opts = Gen.codegen_opts(opts)
 
-    with {:ok, schema} <- Resolver.resolve_path(path, resolve_opts) do
-      codegen_opts = [
-        wire_module: Keyword.get(opts, :wire_module, Flatbuf.Generated.Wire),
-        namespace: Keyword.get(opts, :namespace),
-        niceties: Keyword.get(opts, :niceties, [])
-      ]
-
-      {:ok, Codegen.generate(schema, codegen_opts)}
+    with {:ok, schema} <- Resolver.resolve_path(path, resolve_opts),
+         :ok <- Codegen.validate([schema], codegen_opts) do
+      {:ok, Codegen.generate_all([schema], codegen_opts)}
     end
   end
 end

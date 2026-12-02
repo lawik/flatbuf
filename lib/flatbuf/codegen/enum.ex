@@ -39,7 +39,7 @@ defmodule Flatbuf.Codegen.Enum do
 
     source = """
     defmodule #{module_name} do
-      @moduledoc "Generated from FlatBuffers enum #{enum.name}. Do not edit."
+      #{Flatbuf.Codegen.moduledoc(opts, "Generated from FlatBuffers enum #{enum.name}. Do not edit.")}
 
       @type t :: #{types}
 
@@ -57,6 +57,14 @@ defmodule Flatbuf.Codegen.Enum do
       @doc false
       def __flatbuf__(:underlying_type), do: #{inspect(enum.underlying_type)}
       def __flatbuf__(:bit_flags?), do: false
+    #{if Keyword.get(opts, :json, true), do: plain_json_funs(enum), else: ""}end
+    """
+
+    {module_atom, source}
+  end
+
+  defp plain_json_funs(enum) do
+    """
 
       @doc false
       def __to_json__(atom) when is_atom(atom), do: Atom.to_string(atom)
@@ -89,10 +97,7 @@ defmodule Flatbuf.Codegen.Enum do
       def __from_json__(int) when is_integer(int) do
         from_value(int) || raise("unknown #{enum.name} value: " <> Integer.to_string(int))
       end
-    end
     """
-
-    {module_atom, source}
   end
 
   # bit_flags enum: value/1 accepts an atom OR a list of atoms (OR'd),
@@ -116,13 +121,7 @@ defmodule Flatbuf.Codegen.Enum do
 
     source = """
     defmodule #{module_name} do
-      @moduledoc \"\"\"
-      Generated from FlatBuffers bit_flags enum #{enum.name}. Do not edit.
-
-      Values are powers of two; the decoder returns the *list* of
-      variants present in the integer, the encoder accepts a list and
-      OR's their bit values.
-      \"\"\"
+      #{Flatbuf.Codegen.moduledoc(opts, "Generated from FlatBuffers bit_flags enum #{enum.name}. Do not edit.\n\nValues are powers of two; the decoder returns the *list* of\nvariants present in the integer, the encoder accepts a list and\nOR's their bit values.")}
 
       import Bitwise
 
@@ -154,6 +153,14 @@ defmodule Flatbuf.Codegen.Enum do
       @doc false
       def __flatbuf__(:underlying_type), do: #{inspect(enum.underlying_type)}
       def __flatbuf__(:bit_flags?), do: true
+    #{if Keyword.get(opts, :json, true), do: bit_flags_json_funs(enum), else: ""}end
+    """
+
+    {module_atom, source}
+  end
+
+  defp bit_flags_json_funs(enum) do
+    """
 
       @doc false
       # Empty flag set: flatc emits `0` (integer), not an empty string.
@@ -185,9 +192,6 @@ defmodule Flatbuf.Codegen.Enum do
       end
 
       def __from_json__(int) when is_integer(int), do: from_value(int)
-    end
     """
-
-    {module_atom, source}
   end
 end

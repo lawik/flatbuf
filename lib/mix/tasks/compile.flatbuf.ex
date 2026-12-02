@@ -47,6 +47,17 @@ defmodule Mix.Tasks.Compile.Flatbuf do
     * `:niceties` — list of atoms enabling generated-table niceties:
       `:behaviour` (implements `Flatbuf.Table`), `:jason` (derives
       `Jason.Encoder`). Unknown atoms abort the compile.
+    * `:json`, `:verify`, `:accessors`, `:moduledoc` — set to `false`
+      to leave out, respectively, the JSON functions, the verifier,
+      the public position-level accessors, and the module docs
+      (`@moduledoc false`). The equivalents of `mix flatbuf.gen`'s
+      `--no-json`, `--no-verify`, `--no-accessors`, `--no-moduledoc`.
+      Default `true`.
+    * `:single_module` — a module name (`"MyApp.Fb"`); emit one
+      map-based module instead of a module per type. See the
+      "Single-module output" section of `mix help flatbuf.gen`.
+    * `:roots` — with `:single_module`, the list of table names to
+      expose as entry points (default: every table).
 
   ## Nicety dependency caveats
 
@@ -196,13 +207,7 @@ defmodule Mix.Tasks.Compile.Flatbuf do
       true ->
         schemas = fetch_schemas!(app, flatbuf)
 
-        plan_opts = [
-          out: Keyword.get(flatbuf, :out, "lib"),
-          wire_module: Keyword.get(flatbuf, :wire_module, "Flatbuf.Generated.Wire"),
-          namespace: Keyword.get(flatbuf, :namespace),
-          include: Keyword.get(flatbuf, :include, []),
-          niceties: fetch_niceties!(app, flatbuf)
-        ]
+        plan_opts = fetch_plan_opts!(app, flatbuf)
 
         {:ok, schemas, plan_opts}
     end
@@ -224,8 +229,8 @@ defmodule Mix.Tasks.Compile.Flatbuf do
     end
   end
 
-  defp fetch_niceties!(app, flatbuf) do
-    Gen.validate_niceties!(Keyword.get(flatbuf, :niceties, []))
+  defp fetch_plan_opts!(app, flatbuf) do
+    Gen.config_plan_opts(flatbuf)
   rescue
     e in ArgumentError ->
       Mix.raise("config :#{app}, :flatbuf — " <> Exception.message(e))
@@ -280,7 +285,8 @@ defmodule Mix.Tasks.Compile.Flatbuf do
     # emit's inputs are traceable; `out` is excluded because it's
     # already reflected in each artifact path.
     opts
-    |> Keyword.take([:wire_module, :namespace, :include, :niceties])
+    |> Keyword.drop([:out])
+    |> Enum.sort()
     |> :erlang.term_to_binary()
     |> :erlang.md5()
   end

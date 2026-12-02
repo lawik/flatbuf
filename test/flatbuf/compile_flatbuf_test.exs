@@ -154,6 +154,33 @@ defmodule Mix.Tasks.Compile.FlatbufTest do
     assert File.stat!(note_b).mtime == note_b_mtime
   end
 
+  test "switching to single-module output replaces the per-type files", ctx do
+    {:ok, []} =
+      Mix.Tasks.Compile.Flatbuf.do_compile([ctx.schema_a], plan_opts(ctx.out_dir), ctx.manifest)
+
+    doc = Path.join([ctx.out_dir, "compile_flatbuf_test", "a", "doc.ex"])
+    assert File.exists?(doc)
+
+    single_opts =
+      plan_opts(ctx.out_dir) ++
+        [single_module: "CompileFlatbufTest.Fb", json: false, moduledoc: false]
+
+    {:ok, []} = Mix.Tasks.Compile.Flatbuf.do_compile([ctx.schema_a], single_opts, ctx.manifest)
+
+    single = Path.join([ctx.out_dir, "compile_flatbuf_test", "fb.ex"])
+    assert File.exists?(single)
+    refute File.exists?(doc)
+    refute File.exists?(Path.join([ctx.out_dir, "compile_flatbuf_test", "wire.ex"]))
+
+    source = File.read!(single)
+    assert source =~ "@moduledoc false"
+    assert source =~ "def decode_doc("
+    refute source =~ "json"
+
+    assert {:noop, []} =
+             Mix.Tasks.Compile.Flatbuf.do_compile([ctx.schema_a], single_opts, ctx.manifest)
+  end
+
   test "a corrupt manifest is treated as empty instead of crashing", ctx do
     File.write!(ctx.manifest, "definitely not term_to_binary output")
 
@@ -208,6 +235,14 @@ defmodule Mix.Tasks.Compile.FlatbufTest do
       Application.put_env(:flatbuf, :flatbuf, out: "lib")
 
       assert_raise Mix.Error, ~r/needs a :schemas key.*config :flatbuf, :flatbuf/s, fn ->
+        Mix.Tasks.Compile.Flatbuf.run([])
+      end
+    end
+
+    test "a non-boolean feature flag in config raises naming the key" do
+      Application.put_env(:flatbuf, :flatbuf, schemas: ["never_read.fbs"], json: :off)
+
+      assert_raise Mix.Error, ~r/config :flatbuf, :flatbuf — :json must be true or false/, fn ->
         Mix.Tasks.Compile.Flatbuf.run([])
       end
     end

@@ -81,19 +81,32 @@ defmodule Flatbuf.Test.ValueGen do
     * `:specials` — allow `:nan` / `:infinity` / `:neg_infinity` in
       table float fields (default `true`).
     * `:max_vector` — maximum generated vector length (default 4).
+    * `:max_table_depth` — how many levels of nested tables to
+      generate before bottoming out in empty tables (default
+      `:infinity`). Required for schemas with recursive tables, since
+      the generator tree is built eagerly.
   """
   def root_gen(%Schema{} = schema, fqn, opts \\ []) when is_binary(fqn) do
     opts = %{
       union_vector_nils: Keyword.get(opts, :union_vector_nils, true),
       specials: Keyword.get(opts, :specials, true),
-      max_vector: Keyword.get(opts, :max_vector, 4)
+      max_vector: Keyword.get(opts, :max_vector, 4),
+      table_depth: Keyword.get(opts, :max_table_depth, :infinity)
     }
 
     %Table{} = t = Schema.get(schema, fqn)
     table_gen(schema, t, opts)
   end
 
+  defp table_gen(_schema, %Table{}, %{table_depth: 0}), do: constant(%{})
+
   defp table_gen(schema, %Table{} = t, opts) do
+    opts =
+      case opts.table_depth do
+        :infinity -> opts
+        n -> %{opts | table_depth: n - 1}
+      end
+
     t.fields
     |> Map.new(fn f -> {f.name, field_gen(schema, f, opts)} end)
     |> fixed_map()

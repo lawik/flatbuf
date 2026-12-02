@@ -143,6 +143,176 @@ defmodule Flatbuf.GenTest do
     end
   end
 
+  describe "generation flags" do
+    @rich_source """
+    namespace GenTest.Rich;
+
+    enum Kind : byte { A, B }
+    table Leaf { kind: Kind; }
+    table Doc { value: int; leaf: Leaf; }
+
+    root_type Doc;
+    """
+
+    setup ctx do
+      rich = Path.join(ctx.tmp, "rich.fbs")
+      File.write!(rich, @rich_source)
+      {:ok, rich: rich}
+    end
+
+    defp generated(out_dir) do
+      [out_dir, "**", "*.ex"]
+      |> Path.join()
+      |> Path.wildcard()
+      |> Map.new(&{Path.relative_to(&1, out_dir), File.read!(&1)})
+    end
+
+    test "flatbuf.gen --no-json --no-verify --no-accessors --no-moduledoc trims every file",
+         ctx do
+      Mix.Task.rerun(
+        "flatbuf.gen",
+        [ctx.rich, "--out", ctx.out_dir, "--wire-module", "GenTest.Rich.Wire"] ++
+          ~w(--no-json --no-verify --no-accessors --no-moduledoc)
+      )
+
+      files = generated(ctx.out_dir)
+      assert map_size(files) == 4
+
+      for {path, source} <- files do
+        assert source =~ "@moduledoc false", path
+        refute source =~ "json", path
+        refute source =~ "def verify", path
+        refute source =~ "def decode_field_", path
+      end
+    end
+
+    test "flatbuf.gen.check takes the same flags and catches a flag mismatch", ctx do
+      base = [ctx.rich, "--out", ctx.out_dir, "--wire-module", "GenTest.Rich.Wire"]
+
+      Mix.Task.rerun("flatbuf.gen", base ++ ["--no-json"])
+      Mix.Task.rerun("flatbuf.gen.check", base ++ ["--no-json"])
+
+      # Checking without the flag means "would regenerating change
+      # anything?" — yes: the JSON functions would come back.
+      assert_raise Mix.Error, ~r/flatbuf\.gen\.check: \d+ drift/, fn ->
+        Mix.Task.rerun("flatbuf.gen.check", base)
+      end
+    end
+
+    test "flatbuf.gen --single-module writes exactly one file", ctx do
+      args = [
+        ctx.rich,
+        "--out",
+        ctx.out_dir,
+        "--single-module",
+        "GenTest.Rich.Fb",
+        "--no-moduledoc"
+      ]
+
+      Mix.Task.rerun("flatbuf.gen", args)
+
+      assert [{"gen_test/rich/fb.ex", source}] = Map.to_list(generated(ctx.out_dir))
+      assert source =~ "defmodule GenTest.Rich.Fb do"
+      assert source =~ "def decode_doc("
+      assert source =~ "def decode_leaf("
+      assert source =~ "def kind_value("
+
+      Mix.Task.rerun("flatbuf.gen.check", args)
+    end
+
+    test "flatbuf.gen --single-module --root limits the entry points", ctx do
+      Mix.Task.rerun("flatbuf.gen", [
+        ctx.rich,
+        "--out",
+        ctx.out_dir,
+        "--single-module",
+        "GenTest.Rich.Fb",
+        "--root",
+        "Doc"
+      ])
+
+      assert [{_path, source}] = Map.to_list(generated(ctx.out_dir))
+      assert source =~ "def decode_doc("
+      refute source =~ "def decode_leaf("
+      assert source =~ "defp leaf__decode_at("
+    end
+
+    test "an unknown --root is a Mix error naming it", ctx do
+      assert_raise Mix.Error, ~r/root "Nope" does not name a table/, fn ->
+        Mix.Task.rerun("flatbuf.gen", [
+          ctx.rich,
+          "--out",
+          ctx.out_dir,
+          "--single-module",
+          "GenTest.Rich.Fb",
+          "--root",
+          "Nope"
+        ])
+      end
+    end
+
+    test "--root without --single-module is a Mix error", ctx do
+      assert_raise Mix.Error, ~r/roots only apply to single-module output/, fn ->
+        Mix.Task.rerun("flatbuf.gen", [ctx.rich, "--out", ctx.out_dir, "--root", "Doc"])
+      end
+    end
+
+    test "colliding type names are a Mix error naming both types", ctx do
+      path = Path.join(ctx.tmp, "collide.fbs")
+
+      File.write!(path, """
+      namespace A;
+      table Item { x: int; }
+      namespace B;
+      table Item { y: int; }
+      """)
+
+      for mode <- [["--single-module", "GenTest.Collide"], ["--namespace", "GenTest.Collide"]] do
+        assert_raise Mix.Error, ~r/"A\.Item", "B\.Item".*collide/s, fn ->
+          Mix.Task.rerun("flatbuf.gen", [path, "--out", ctx.out_dir] ++ mode)
+        end
+      end
+
+      refute File.exists?(ctx.out_dir)
+    end
+
+    test "generate_from_path takes the flags and reports naming errors as tuples", ctx do
+      assert {:ok, [{GenTest.Rich.One, source}]} =
+               Flatbuf.generate_from_path(ctx.rich,
+                 single_module: "GenTest.Rich.One",
+                 json: false,
+                 verify: false,
+                 moduledoc: false,
+                 roots: ["Doc"]
+               )
+
+      assert source =~ "@moduledoc false"
+      refute source =~ "json"
+      refute source =~ "verify_doc"
+
+      assert {:ok, artifacts} = Flatbuf.generate_from_path(ctx.rich, json: false)
+      refute Enum.any?(artifacts, fn {_mod, src} -> src =~ "json" end)
+
+      assert {:error, {:unknown_root, "Nope"}} =
+               Flatbuf.generate_from_path(ctx.rich,
+                 single_module: GenTest.Rich.One,
+                 roots: ["Nope"]
+               )
+    end
+
+    test "config_plan_opts validates flag values" do
+      opts = Gen.config_plan_opts(schemas: [], json: false, single_module: "A.B", roots: ["T"])
+      assert opts[:json] == false
+      assert opts[:single_module] == "A.B"
+      assert opts[:roots] == ["T"]
+      refute Keyword.has_key?(opts, :verify)
+
+      assert_raise ArgumentError, ~r/:verify must be true or false/, fn ->
+        Gen.config_plan_opts(verify: "no")
+      end
+    end
+  end
+
   describe "niceties validation" do
     test "parse_niceties accepts the known set" do
       assert Gen.parse_niceties(nil) == []

@@ -11,7 +11,7 @@ defmodule Flatbuf.Codegen.Wire do
 
   @template ~S'''
   defmodule <%= MODULE %> do
-    @moduledoc "Generated FlatBuffers wire helper. Do not edit by hand."
+    <%= MODULEDOC %>
 
     # ---------------------------------------------------------------------
     # Readers
@@ -145,6 +145,101 @@ defmodule Flatbuf.Codegen.Wire do
     @doc "Return the absolute position of element `i` in a vector at `pos`."
     def vector_elem_pos(pos, i, elem_size), do: pos + 4 + i * elem_size
 
+    #@@section limits
+    # ---------------------------------------------------------------------
+    # Decode / verify limits
+    #
+    # FlatBuffers offsets only point forward, so a buffer can never
+    # contain a cycle — but it can legally point at one subtree many
+    # times. Nest that a few levels deep and a tiny buffer describes an
+    # exponentially large tree. Every generated decoder and verifier
+    # therefore carries a nesting depth and a shared visit budget (an
+    # `:atomics` counter, so the decoder's return values stay plain
+    # terms) and stops cleanly once either runs out.
+    #
+    # The budget is counted in bytes of buffer visited: 4 per table
+    # (its soffset — the least a table occupies) and the element size
+    # per vector element. Visiting every part of a buffer once can
+    # therefore never cost more than the buffer's size, which is the
+    # default budget; only repeated visits to shared data exceed it.
+    # ---------------------------------------------------------------------
+
+    @doc """
+    Resolve the `:max_depth` / `:budget` options for `buf` into
+    `{max_depth, budget}`, where `budget` is the counter the generated
+    readers charge. The budget defaults to the buffer's byte size (at
+    least 1024).
+    """
+    def limits(buf, opts) do
+      max_depth =
+        case Keyword.get(opts, :max_depth, 64) do
+          n when is_integer(n) and n >= 0 ->
+            n
+
+          other ->
+            raise ArgumentError,
+                  ":max_depth must be a non-negative integer, got: " <> inspect(other)
+        end
+
+      initial =
+        case Keyword.get(opts, :budget) do
+          nil ->
+            max(byte_size(buf), 1024)
+
+          :infinity ->
+            0x7FFFFFFFFFFFFFFF
+
+          n when is_integer(n) and n >= 0 ->
+            min(n, 0x7FFFFFFFFFFFFFFF)
+
+          other ->
+            raise ArgumentError,
+                  ":budget must be a non-negative integer or :infinity, got: " <> inspect(other)
+        end
+
+      budget = :atomics.new(1, signed: true)
+      :atomics.put(budget, 1, initial)
+      {max_depth, budget}
+    end
+
+    @doc """
+    Run `fun.(max_depth, budget)` with limits resolved from `opts`,
+    raising `ArgumentError` if the decode exceeds one. Backs the
+    position-level readers (`decode_at/3`, field accessors), which
+    return bare values rather than result tuples.
+    """
+    def with_limits(buf, opts, fun) when is_function(fun, 2) do
+      {max_depth, budget} = limits(buf, opts)
+
+      try do
+        fun.(max_depth, budget)
+      catch
+        {:flatbuf_limit, reason} ->
+          raise ArgumentError, "flatbuf decode limit exceeded: " <> Atom.to_string(reason)
+      end
+    end
+
+    @doc """
+    Account for entering one table during decode. Throws
+    `{:flatbuf_limit, :depth_exceeded}` or
+    `{:flatbuf_limit, :budget_exceeded}`; the generated `decode/2`
+    turns either into an `{:error, reason}` tuple.
+    """
+    def charge_table(depth, budget) do
+      if depth <= 0, do: throw({:flatbuf_limit, :depth_exceeded})
+      charge(budget, 4)
+    end
+
+    @doc "Charge `n` bytes (vector elements) against the decode budget."
+    def charge(budget, n) do
+      if :atomics.sub_get(budget, 1, n) < 0 do
+        throw({:flatbuf_limit, :budget_exceeded})
+      end
+
+      :ok
+    end
+
+    #@@section hash
     # ---------------------------------------------------------------------
     # `(hash: "…")` attribute support
     #
@@ -153,39 +248,38 @@ defmodule Flatbuf.Codegen.Wire do
     # integer or the source string; `maybe_hash/2` dispatches.
     # ---------------------------------------------------------------------
 
-    @fnv32_offset 0x811C9DC5
-    @fnv32_prime 0x01000193
-    @fnv64_offset 0xCBF29CE484222325
-    @fnv64_prime 0x00000100000001B3
-    @u32_mask 0xFFFFFFFF
-    @u64_mask 0xFFFFFFFFFFFFFFFF
-
     @doc "Pass-through for already-hashed integers; hash binaries with `alg`."
-    def maybe_hash(nil, _alg), do: nil
-    def maybe_hash(int, _alg) when is_integer(int), do: int
-    def maybe_hash(s, :fnv1_32) when is_binary(s), do: fnv1_32(s)
-    def maybe_hash(s, :fnv1a_32) when is_binary(s), do: fnv1a_32(s)
-    def maybe_hash(s, :fnv1_64) when is_binary(s), do: fnv1_64(s)
-    def maybe_hash(s, :fnv1a_64) when is_binary(s), do: fnv1a_64(s)
+    def maybe_hash(value, alg) do
+      cond do
+        is_nil(value) -> nil
+        is_integer(value) -> value
+        is_binary(value) -> hash(value, alg)
+      end
+    end
+
+    defp hash(s, :fnv1_32), do: fnv1_32(s)
+    defp hash(s, :fnv1a_32), do: fnv1a_32(s)
+    defp hash(s, :fnv1_64), do: fnv1_64(s)
+    defp hash(s, :fnv1a_64), do: fnv1a_64(s)
 
     @doc "FNV-1 32-bit hash."
     def fnv1_32(s) when is_binary(s) do
-      fnv1_loop(s, @fnv32_offset, @fnv32_prime, @u32_mask)
+      fnv1_loop(s, 0x811C9DC5, 0x01000193, 0xFFFFFFFF)
     end
 
     @doc "FNV-1a 32-bit hash."
     def fnv1a_32(s) when is_binary(s) do
-      fnv1a_loop(s, @fnv32_offset, @fnv32_prime, @u32_mask)
+      fnv1a_loop(s, 0x811C9DC5, 0x01000193, 0xFFFFFFFF)
     end
 
     @doc "FNV-1 64-bit hash."
     def fnv1_64(s) when is_binary(s) do
-      fnv1_loop(s, @fnv64_offset, @fnv64_prime, @u64_mask)
+      fnv1_loop(s, 0xCBF29CE484222325, 0x00000100000001B3, 0xFFFFFFFFFFFFFFFF)
     end
 
     @doc "FNV-1a 64-bit hash."
     def fnv1a_64(s) when is_binary(s) do
-      fnv1a_loop(s, @fnv64_offset, @fnv64_prime, @u64_mask)
+      fnv1a_loop(s, 0xCBF29CE484222325, 0x00000100000001B3, 0xFFFFFFFFFFFFFFFF)
     end
 
     defp fnv1_loop(<<>>, acc, _prime, _mask), do: acc
@@ -202,6 +296,7 @@ defmodule Flatbuf.Codegen.Wire do
       fnv1a_loop(rest, acc, prime, mask)
     end
 
+    #@@section search
     @doc """
     Binary-search a vector of `uoffset_t` (`[Table]`) by `target` key.
 
@@ -245,6 +340,7 @@ defmodule Flatbuf.Codegen.Wire do
     defp compare_keys(a, b) when is_number(a) and is_number(b), do: a - b
     defp compare_keys(a, b), do: if(a < b, do: -1, else: if(a > b, do: 1, else: 0))
 
+    #@@section core
     # ---------------------------------------------------------------------
     # Encode-side scalar validation — generated `build/2` code routes
     # every scalar headed for the wire through these. Elixir binary
@@ -260,26 +356,27 @@ defmodule Flatbuf.Codegen.Wire do
     for a wrong-typed value and `{:scalar_out_of_range, field, kind,
     value}` for an out-of-range integer.
     """
-    def check_scalar!(value, :bool, field) do
-      if is_boolean(value), do: value, else: throw({:invalid_scalar, field, :bool, value})
-    end
-
-    # `:nan` / `:infinity` / `:neg_infinity` are this library's spelling
-    # of the IEEE 754 specials; `push_f32/2` and `push_f64/2` write
-    # their bit patterns directly.
-    def check_scalar!(value, kind, field) when kind in [:f32, :f64] do
-      if is_number(value) or value in [:nan, :infinity, :neg_infinity],
-        do: value,
-        else: throw({:invalid_scalar, field, kind, value})
-    end
-
     def check_scalar!(value, kind, field) do
-      {lo, hi} = scalar_range(kind)
-
       cond do
-        not is_integer(value) -> throw({:invalid_scalar, field, kind, value})
-        value < lo or value > hi -> throw({:scalar_out_of_range, field, kind, value})
-        true -> value
+        kind == :bool ->
+          if is_boolean(value), do: value, else: throw({:invalid_scalar, field, :bool, value})
+
+        # `:nan` / `:infinity` / `:neg_infinity` are this library's
+        # spelling of the IEEE 754 specials; `push_f32/2` and
+        # `push_f64/2` write their bit patterns directly.
+        kind == :f32 or kind == :f64 ->
+          if is_number(value) or value in [:nan, :infinity, :neg_infinity],
+            do: value,
+            else: throw({:invalid_scalar, field, kind, value})
+
+        true ->
+          {lo, hi} = scalar_range(kind)
+
+          cond do
+            not is_integer(value) -> throw({:invalid_scalar, field, kind, value})
+            value < lo or value > hi -> throw({:scalar_out_of_range, field, kind, value})
+            true -> value
+          end
       end
     end
 
@@ -299,6 +396,7 @@ defmodule Flatbuf.Codegen.Wire do
     defp scalar_range(:i64), do: {-0x8000000000000000, 0x7FFFFFFFFFFFFFFF}
     defp scalar_range(:u64), do: {0, 0xFFFFFFFFFFFFFFFF}
 
+    #@@section verify
     # ---------------------------------------------------------------------
     # Verifier primitives — used by generated `verify/1` to bounds-check
     # every offset before the reader follows it. Returning `:ok` or
@@ -373,9 +471,13 @@ defmodule Flatbuf.Codegen.Wire do
     the segment prepended. Paths build up root-first as the error
     unwinds back to `verify/2`.
     """
-    def verify_path(:ok, _seg), do: :ok
-    def verify_path({:error, reason}, seg), do: {:error, reason, [seg]}
-    def verify_path({:error, reason, path}, seg), do: {:error, reason, [seg | path]}
+    def verify_path(result, seg) do
+      case result do
+        :ok -> :ok
+        {:error, reason} -> {:error, reason, [seg]}
+        {:error, reason, path} -> {:error, reason, [seg | path]}
+      end
+    end
 
     @doc """
     Check that an inline field at table-relative voffset `off` spanning
@@ -390,6 +492,27 @@ defmodule Flatbuf.Codegen.Wire do
       if off + len <= inline_size,
         do: :ok,
         else: {:error, {:inline_field_out_of_bounds, off, len, inline_size}}
+    end
+
+    @doc """
+    Charge `n` bytes against the verifier's visit budget (see
+    `limits/2`). Returns `:ok`, or `{:error, :budget_exceeded}` once
+    the budget is spent.
+    """
+    def verify_charge(budget, n) do
+      if :atomics.sub_get(budget, 1, n) < 0,
+        do: {:error, :budget_exceeded},
+        else: :ok
+    end
+
+    @doc """
+    Charge one table visit against `budget`, then verify the table
+    header at `table_pos` (see `verify_table_header/2`).
+    """
+    def verify_table_header(buf, table_pos, budget) do
+      with :ok <- verify_charge(budget, 4) do
+        verify_table_header(buf, table_pos)
+      end
     end
 
     @doc """
@@ -422,12 +545,13 @@ defmodule Flatbuf.Codegen.Wire do
       end
     end
 
+    #@@section core
     # ---------------------------------------------------------------------
     # Builder
     # ---------------------------------------------------------------------
 
     defmodule Builder do
-      @moduledoc "FlatBuffers builder state."
+      <%= BUILDER_MODULEDOC %>
 
       @type t :: %__MODULE__{
               bytes: iolist(),
@@ -467,7 +591,7 @@ defmodule Flatbuf.Codegen.Wire do
     def size(%Builder{size: size}), do: size
 
     # Push a raw binary without alignment.
-    defp push_raw(%Builder{} = b, bin) when is_binary(bin) do
+    defp push_raw(b, bin) when is_binary(bin) do
       case byte_size(bin) do
         0 -> b
         n -> %{b | bytes: [bin | b.bytes], size: b.size + n}
@@ -826,14 +950,48 @@ defmodule Flatbuf.Codegen.Wire do
   end
   '''
 
+  # The template is cut into named sections at `#@@section NAME` marker
+  # lines so optional helper groups can be left out of the emitted
+  # module. Text before the first marker belongs to `core`.
+  @sections @template
+            |> String.split(~r/^ *#@@section (?=\w+$)/m)
+            |> then(fn [first | rest] ->
+              [{"core", first} | Enum.map(rest, &List.to_tuple(String.split(&1, "\n", parts: 2)))]
+            end)
+
+  @optional_sections ~w(hash search verify)a
+
   @doc """
   Generate the wire helper module source.
 
   Returns `{module_name_atom, source_string}`.
+
+  Options:
+
+    * `:moduledoc` (default `true`) — `false` emits `@moduledoc false`.
+    * `:hash` (default `true`) — include the FNV helpers backing the
+      `(hash: "…")` field attribute.
+    * `:search` (default `true`) — include the binary search backing
+      the `find_<field>_by_<key>/3` accessors.
+    * `:verify` (default `true`) — include the verifier primitives.
   """
-  @spec generate(module()) :: {module(), String.t()}
-  def generate(module_name) when is_atom(module_name) do
-    src = fill_template(@template, %{"MODULE" => inspect(module_name)})
+  @spec generate(module(), keyword()) :: {module(), String.t()}
+  def generate(module_name, opts \\ []) when is_atom(module_name) do
+    dropped = for s <- @optional_sections, not Keyword.get(opts, s, true), do: Atom.to_string(s)
+
+    template =
+      for {name, text} <- @sections, name not in dropped, into: "", do: text
+
+    moduledoc =
+      Flatbuf.Codegen.moduledoc(opts, "Generated FlatBuffers wire helper. Do not edit by hand.")
+
+    src =
+      fill_template(template, %{
+        "MODULE" => inspect(module_name),
+        "MODULEDOC" => moduledoc,
+        "BUILDER_MODULEDOC" => Flatbuf.Codegen.moduledoc(opts, "FlatBuffers builder state.")
+      })
+
     {module_name, src}
   end
 

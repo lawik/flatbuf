@@ -10,10 +10,21 @@ defmodule Flatbuf.Table do
       Code.ensure_loaded?(MyApp.Schema.Monster) and
         function_exported?(MyApp.Schema.Monster, :__flatbuf_table__, 0)
 
-  Generated tables already expose `decode/1`, `encode/1`, and
-  `verify/2` (with a default-argument head that also exports
-  `verify/1`) regardless — the behaviour just makes those callbacks
-  contractual and gives you a `t/0` typespec to lean on.
+  Generated tables already expose `decode/2`, `encode/1`, and
+  `verify/2` (with default-argument heads that also export `decode/1`
+  and `verify/1`) regardless — the behaviour just makes those
+  callbacks contractual and gives you a `t/0` typespec to lean on.
+  `verify/1,2` only exist when the verifier is generated (it is
+  unless `verify: false` / `--no-verify` is set), so they are optional
+  callbacks.
+
+  Both `decode/2` and `verify/2` take `:max_depth` (default 64) and
+  `:budget` (default: the buffer's byte size, at least 1024) so a
+  hostile buffer that points at one subtree over and over cannot make
+  them do unbounded work; see the generated `decode/2` docs.
+
+  The behaviour is a multi-module feature: the single-module output
+  has no per-table modules to attach it to.
 
   The behaviour attaches to *every* generated table when the nicety is
   enabled. Any table can serve as the root of a nested_flatbuffer or a
@@ -33,9 +44,10 @@ defmodule Flatbuf.Table do
   @type verify_path :: [atom() | non_neg_integer()]
 
   @callback decode(binary()) :: {:ok, t()} | {:error, term()}
+  @callback decode(binary(), opts :: keyword()) :: {:ok, t()} | {:error, term()}
   @callback encode(t() | map()) :: {:ok, binary()} | {:error, term()}
   @callback verify(binary()) :: :ok | {:error, term(), verify_path()}
   @callback verify(binary(), opts :: keyword()) :: :ok | {:error, term(), verify_path()}
 
-  @optional_callbacks verify: 2
+  @optional_callbacks decode: 2, verify: 1, verify: 2
 end

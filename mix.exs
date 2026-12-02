@@ -1,7 +1,7 @@
 defmodule Flatbuf.MixProject do
   use Mix.Project
 
-  @version "0.1.0"
+  @version "0.2.0"
 
   @description """
   Pure-Elixir FlatBuffers with compile-time, file-emitting codegen.
@@ -13,8 +13,8 @@ defmodule Flatbuf.MixProject do
       app: :flatbuf,
       version: @version,
       # 1.18 is the real floor: generated code uses the built-in `JSON`
-      # module, which landed in Elixir 1.18. CI runs the suite on 1.18
-      # and 1.19 so the claim is tested, not just asserted.
+      # module, which landed in Elixir 1.18. CI runs the suite on 1.18,
+      # 1.19, and 1.20 so the claim is tested, not just asserted.
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
@@ -108,14 +108,13 @@ defmodule Flatbuf.MixProject do
 
   defp deps do
     [
-      {:nstandard, "~> 0.3", only: [:dev, :test], runtime: false},
-      {:igniter, "~> 0.6", only: [:dev, :test]},
+      {:nstandard, "~> 0.5", only: [:dev, :test], runtime: false},
       {:jason, "~> 1.4", only: [:dev, :test]},
       {:ex_doc, "~> 0.40", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:spellweaver, "~> 0.1", only: [:dev, :test], runtime: false},
-      {:stream_data, "~> 1.0", only: [:dev, :test]}
+      {:stream_data, "~> 1.4", only: [:dev, :test]}
     ]
   end
 end

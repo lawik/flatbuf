@@ -20,42 +20,145 @@ defmodule Flatbuf.Gen do
           wire_module: module() | String.t(),
           namespace: String.t() | nil,
           include: [Path.t()],
-          niceties: [atom()]
+          niceties: [atom()],
+          json: boolean(),
+          verify: boolean(),
+          accessors: boolean(),
+          moduledoc: boolean(),
+          single_module: module() | String.t() | nil,
+          roots: [String.t()]
         ]
+
+  # Generation options shared verbatim by the CLI tasks, the Mix
+  # compiler config, and `Flatbuf.generate_from_path/2`.
+  @feature_flags [:json, :verify, :accessors, :moduledoc]
+
+  @doc """
+  `OptionParser` switches shared by `mix flatbuf.gen` and
+  `mix flatbuf.gen.check`.
+  """
+  @spec cli_switches() :: keyword()
+  def cli_switches() do
+    [
+      out: :string,
+      wire_module: :string,
+      namespace: :string,
+      include: :keep,
+      niceties: :string,
+      json: :boolean,
+      verify: :boolean,
+      accessors: :boolean,
+      moduledoc: :boolean,
+      single_module: :string,
+      root: :keep
+    ]
+  end
+
+  @doc """
+  Turn parsed CLI switches (see `cli_switches/0`) into `plan/2` options.
+  Raises `ArgumentError` for an unknown nicety.
+  """
+  @spec cli_plan_opts(keyword()) :: plan_options()
+  def cli_plan_opts(opts) do
+    [
+      out: Keyword.get(opts, :out, "lib"),
+      wire_module: opts[:wire_module] || "Flatbuf.Generated.Wire",
+      namespace: opts[:namespace],
+      include: Keyword.get_values(opts, :include),
+      niceties: parse_niceties(opts[:niceties]),
+      single_module: opts[:single_module],
+      roots: Keyword.get_values(opts, :root)
+    ] ++ Keyword.take(opts, @feature_flags)
+  end
+
+  @doc """
+  Turn a `config :app, :flatbuf` keyword list into `plan/2` options.
+  Raises `ArgumentError` for unknown niceties or a non-boolean flag.
+  """
+  @spec config_plan_opts(keyword()) :: plan_options()
+  def config_plan_opts(config) do
+    flags =
+      for flag <- @feature_flags, Keyword.has_key?(config, flag) do
+        case Keyword.fetch!(config, flag) do
+          value when is_boolean(value) ->
+            {flag, value}
+
+          other ->
+            raise ArgumentError, "#{inspect(flag)} must be true or false, got: #{inspect(other)}"
+        end
+      end
+
+    [
+      out: Keyword.get(config, :out, "lib"),
+      wire_module: Keyword.get(config, :wire_module, "Flatbuf.Generated.Wire"),
+      namespace: Keyword.get(config, :namespace),
+      include: Keyword.get(config, :include, []),
+      niceties: validate_niceties!(Keyword.get(config, :niceties, [])),
+      single_module: Keyword.get(config, :single_module),
+      roots: Keyword.get(config, :roots, [])
+    ] ++ flags
+  end
+
+  @doc """
+  The `Flatbuf.Codegen` options selected by a `plan/2` option list:
+  string module names become atoms and unset keys take their defaults.
+  """
+  @spec codegen_opts(keyword()) :: Codegen.options()
+  def codegen_opts(opts) do
+    single =
+      case opts[:single_module] do
+        nil -> nil
+        name -> parse_module_name(name)
+      end
+
+    roots =
+      case Keyword.get(opts, :roots) || [] do
+        [] -> nil
+        list -> list
+      end
+
+    [
+      wire_module: parse_module_name(opts[:wire_module] || "Flatbuf.Generated.Wire"),
+      namespace: opts[:namespace],
+      niceties: Keyword.get(opts, :niceties, []),
+      single_module: single,
+      roots: roots
+    ] ++ Enum.map(@feature_flags, &{&1, Keyword.get(opts, &1, true)})
+  end
 
   @doc """
   Resolve each schema path, generate artifacts for the entire set, and
   return a list keyed by absolute output path.
 
-  Duplicate module names across schemas are collapsed (the first
-  schema to emit a module wins). Returns `{:ok, [artifact]}` or the
-  first resolver error.
+  A type reachable from several schemas is emitted once (the first
+  schema to declare it wins). Returns `{:ok, [artifact]}`, the first
+  resolver error, or a `t:Flatbuf.Codegen.error/0` when the options
+  cannot be applied to the schemas (blamed on the first path).
   """
   @spec plan([Path.t()], plan_options()) ::
           {:ok, [artifact()]} | {:error, term()}
   def plan(paths, opts) when is_list(paths) do
     out_dir = Keyword.get(opts, :out, "lib")
-    wire_module = parse_module_name(opts[:wire_module] || "Flatbuf.Generated.Wire")
-    namespace = opts[:namespace]
     include_paths = Keyword.get(opts, :include, [])
-    niceties = Keyword.get(opts, :niceties, [])
+    codegen_opts = codegen_opts(opts)
 
-    codegen_opts = [
-      wire_module: wire_module,
-      namespace: namespace,
-      niceties: niceties
-    ]
-
-    with {:ok, schemas} <- resolve_all(paths, include_paths) do
+    with {:ok, schemas} <- resolve_all(paths, include_paths),
+         :ok <- validate(schemas, codegen_opts, paths) do
       artifacts =
         schemas
-        |> Enum.flat_map(&Codegen.generate(&1, codegen_opts))
-        |> Enum.uniq_by(&elem(&1, 0))
+        |> Codegen.generate_all(codegen_opts)
         |> Enum.map(fn {module, source} ->
           %{module: module, source: source, path: output_path(out_dir, module)}
         end)
 
       {:ok, artifacts}
+    end
+  end
+
+  defp validate(schemas, codegen_opts, paths) do
+    case Codegen.validate(schemas, codegen_opts) do
+      :ok -> :ok
+      {:error, reason} -> {:error, {List.first(paths) || "", reason}}
     end
   end
 
@@ -141,6 +244,12 @@ defmodule Flatbuf.Gen do
 
   def format_error({:cannot_read, path, reason}),
     do: "cannot read #{path}: #{:file.format_error(reason)}"
+
+  def format_error({tag, _, _} = reason) when tag == :name_collision,
+    do: Codegen.format_error(reason)
+
+  def format_error({tag, _} = reason) when tag in [:unknown_root, :invalid_option],
+    do: Codegen.format_error(reason)
 
   def format_error(reason) when is_tuple(reason) and tuple_size(reason) >= 2 do
     list = Tuple.to_list(reason)

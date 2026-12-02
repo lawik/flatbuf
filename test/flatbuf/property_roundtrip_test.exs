@@ -62,6 +62,7 @@ defmodule Flatbuf.PropertyRoundtripTest do
   alias Flatbuf.Schema.Resolver
   alias Flatbuf.Test.CodegenCompiler
   alias Flatbuf.Test.Flatc
+  alias Flatbuf.Test.PropSchemas
   alias Flatbuf.Test.ValueGen
 
   # Modest run counts keep the file fast inside the full suite; bump
@@ -71,134 +72,9 @@ defmodule Flatbuf.PropertyRoundtripTest do
   @flatc_read_runs 12
   @flatc_encode_runs 8
 
-  @sink_schema """
-  namespace PropSink;
-
-  enum Color : byte { Red = 1, Green = 2, Blue = 8 }
-
-  enum Flags : ushort (bit_flags) { A, B, C, D }
-
-  struct Vec3 {
-    x: float;
-    y: float;
-    z: float;
-  }
-
-  table Item {
-    label: string;
-    qty: uint;
-    active: bool = true;
-  }
-
-  table Everything {
-    flag: bool;
-    on: bool = true;
-    i8v: byte;
-    u8v: ubyte;
-    i16v: short;
-    u16v: ushort;
-    i32v: int = 7;
-    u32v: uint;
-    i64v: long;
-    u64v: ulong;
-    f32v: float;
-    f32d: float = 1.5;
-    f64v: double;
-    f64d: double = 2.5;
-    opt_i: int = null;
-    opt_b: bool = null;
-    opt_f: float = null;
-    name: string;
-    bytes: [ubyte];
-    nums: [int];
-    longs: [long];
-    bools: [bool];
-    floats: [float];
-    doubles: [double];
-    strs: [string];
-    color: Color = Green;
-    colors: [Color];
-    flags: Flags;
-    pos: Vec3;
-    positions: [Vec3];
-    item: Item;
-    items: [Item];
-  }
-
-  root_type Everything;
-  """
-
-  @union_schema """
-  namespace PropUnion;
-
-  struct Pt {
-    x: short;
-    y: short;
-  }
-
-  table Sword {
-    dmg: short;
-    name: string;
-  }
-
-  table Shield {
-    hp: int;
-    tags: [string];
-  }
-
-  union Gear { Sword, Shield, Pt, Words: string }
-
-  table Cache {
-    backup: [Gear];
-  }
-
-  table Holder {
-    label: string;
-    g1: Gear;
-    g2: Gear;
-    many: [Gear];
-    cache: Cache;
-  }
-
-  root_type Holder;
-  """
-
-  @struct_schema """
-  namespace PropStruct;
-
-  enum Axis : ubyte { X, Y, Z }
-
-  struct Inner {
-    a: int;
-    b: byte;
-    on: bool;
-  }
-
-  struct Mid {
-    id: ushort;
-    ax: Axis;
-    ds: [double : 2];
-    inners: [Inner : 2];
-    axs: [Axis : 3];
-  }
-
-  struct Outer {
-    tag: ulong;
-    mids: [Mid : 2];
-    d: double;
-    bs: [byte : 5];
-  }
-
-  table Holder {
-    label: string;
-    o: Outer;
-    inner: Inner;
-    os: [Outer];
-    mid: Mid;
-  }
-
-  root_type Holder;
-  """
+  @sink_schema PropSchemas.sink()
+  @union_schema PropSchemas.unions()
+  @struct_schema PropSchemas.structs()
 
   @schema_sources [
     sink: {"PropSink.Everything", @sink_schema},

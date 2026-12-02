@@ -9,11 +9,16 @@ defmodule Mix.Tasks.Flatbuf.Gen.Check do
       mix flatbuf.gen.check SCHEMA.fbs [...] [--out PATH] [--namespace NAME]
                                           [--wire-module NAME] [--include PATH]
                                           [--niceties LIST]
+                                          [--no-json] [--no-verify] [--no-accessors]
+                                          [--no-moduledoc]
+                                          [--single-module NAME [--root TABLE ...]]
 
   Designed for CI: drop it after the tests step, and a forgotten
   regenerate-after-schema-edit gets caught before merge.
 
-  Flags mirror `mix flatbuf.gen` (no `--force`; this task never writes).
+  Flags mirror `mix flatbuf.gen` (no `--force`; this task never writes)
+  and must be the ones the committed files were generated with — the
+  output depends on them, so a different set reports drift.
   """
 
   use Mix.Task
@@ -22,28 +27,13 @@ defmodule Mix.Tasks.Flatbuf.Gen.Check do
 
   @impl Mix.Task
   def run(argv) do
-    {opts, paths} =
-      OptionParser.parse!(argv,
-        strict: [
-          out: :string,
-          wire_module: :string,
-          namespace: :string,
-          include: :keep,
-          niceties: :string
-        ]
-      )
+    {opts, paths} = OptionParser.parse!(argv, strict: Gen.cli_switches())
 
     if paths == [] do
       Mix.raise("flatbuf.gen.check: no schema files given")
     end
 
-    plan_opts = [
-      out: Keyword.get(opts, :out, "lib"),
-      wire_module: opts[:wire_module] || "Flatbuf.Generated.Wire",
-      namespace: opts[:namespace],
-      include: Keyword.get_values(opts, :include),
-      niceties: parse_niceties!(opts[:niceties])
-    ]
+    plan_opts = plan_opts!(opts)
 
     case Gen.plan(paths, plan_opts) do
       {:ok, artifacts} ->
@@ -75,8 +65,8 @@ defmodule Mix.Tasks.Flatbuf.Gen.Check do
     end
   end
 
-  defp parse_niceties!(value) do
-    Gen.parse_niceties(value)
+  defp plan_opts!(opts) do
+    Gen.cli_plan_opts(opts)
   rescue
     e in ArgumentError -> Mix.raise("flatbuf.gen.check: " <> Exception.message(e))
   end

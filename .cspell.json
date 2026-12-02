@@ -73,6 +73,11 @@
     "topo",
     "uninspected",
     "uniontype",
-    "vname"
+    "vname",
+    "arities",
+    "fqns",
+    "heredocs",
+    "prewalk",
+    "subtables"
   ]
 }

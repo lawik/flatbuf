@@ -26,12 +26,11 @@ defmodule Flatbuf.Codegen.Struct do
     decode_body = build_decode(s, schema, ns)
     encode_body = build_encode(s, schema, ns)
     array_helpers = build_array_helpers(s, schema, ns)
-    to_json_body = build_to_json_map(s, schema, ns)
-    from_json_body = build_from_json_map(s, schema, ns)
+    json_funs = if Keyword.get(opts, :json, true), do: build_json_funs(s, schema, ns), else: ""
 
     source = """
     defmodule #{module_name} do
-      @moduledoc "Generated from FlatBuffers struct #{s.name}. Do not edit."
+      #{Flatbuf.Codegen.moduledoc(opts, "Generated from FlatBuffers struct #{s.name}. Do not edit.")}
 
       alias #{inspect(wire_module)}, as: Wire
 
@@ -54,6 +53,18 @@ defmodule Flatbuf.Codegen.Struct do
       def encode(value) do
         _ = value
     #{encode_body}  end
+    #{json_funs}
+    #{array_helpers}end
+    """
+
+    {module_atom, source}
+  end
+
+  defp build_json_funs(s, schema, ns) do
+    to_json_body = build_to_json_map(s, schema, ns)
+    from_json_body = build_from_json_map(s, schema, ns)
+
+    """
 
       @doc false
       def __to_json_map__(value) when is_map(value) do
@@ -66,11 +77,7 @@ defmodule Flatbuf.Codegen.Struct do
         %__MODULE__{
     #{from_json_body}    }
       end
-
-    #{array_helpers}end
     """
-
-    {module_atom, source}
   end
 
   defp build_defstruct(s) do

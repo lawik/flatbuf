@@ -5,10 +5,18 @@ defmodule Flatbuf.Codegen.Table do
   The emitted module includes:
 
   * a `defstruct` matching the table's fields,
-  * `decode/1` and `decode_at/2` returning the struct,
+  * `decode/2` and `decode_at/3` returning the struct, both bounded by
+    the `:max_depth` / `:budget` limits,
   * `encode/1` returning a complete buffer,
   * `build/2` for nested-table assembly inside an existing builder,
-  * per-field zero-copy accessors.
+  * `verify/2` (unless `verify: false`), `to_json/1` / `from_json/1`
+    (unless `json: false`),
+  * per-field zero-copy accessors (private under `accessors: false`).
+
+  Internally the readers thread a `(depth, budget)` pair: `decode_at/4`
+  and the `/4` field readers charge every table and vector element
+  against the budget (see the Wire module's limits section), so the
+  public arities are thin wrappers that set the limits up.
   """
 
   alias Flatbuf.Codegen.Naming
@@ -25,27 +33,27 @@ defmodule Flatbuf.Codegen.Table do
     # arg) through every helper that maps FQNs to module names.
     ns = Keyword.get(opts, :namespace)
     # Every table can serve as the root of a (possibly nested) buffer,
-    # so we always emit `decode/1`, `encode/1`, `verify/2`,
-    # `to_json/1`, and `from_json/1`. The schema's `root_type`
+    # so each one gets `decode/2`, `encode/1`, and — unless switched
+    # off — `verify/2`, `to_json/1`, and `from_json/1`. The schema's `root_type`
     # declaration is a hint about the canonical root; it doesn't
     # restrict which tables can act as roots.
     module_name = fqn_to_module(t.name, ns)
     module_atom = Module.concat([module_name])
 
     niceties = Keyword.get(opts, :niceties, [])
+    json? = Keyword.get(opts, :json, true)
+    verify? = Keyword.get(opts, :verify, true)
+    accessors? = Keyword.get(opts, :accessors, true)
 
     defstruct_fields = build_defstruct(t, schema)
     type_spec = build_type_spec(t, schema, ns)
     decode_at_body = build_decode_at(t, schema)
-    accessor_funs = build_accessors(t, schema, ns)
+    accessor_funs = build_accessors(t, schema, ns, accessors?)
     build_body = build_encode_build(t, schema, ns)
-    encode_funs = build_encode_top(schema.file_identifier)
-    to_json_map_body = build_to_json_map(t, schema, ns)
-    from_json_map_body = build_from_json_map(t, schema, ns)
-    json_top = build_json_top()
-    verify_body = build_verify_at(t, schema, ns)
-    verify_top = build_verify_top()
-    always_emit_keys = always_emit_keys(t)
+    encode_funs = build_encode_top(schema.file_identifier, verify?)
+    json_top = if json?, do: build_json_top(), else: ""
+    json_maps = if json?, do: build_json_maps(t, schema, ns), else: ""
+    verify_funs = if verify?, do: build_verify_funs(t, schema, ns), else: ""
     required_check = build_required_check(t)
     file_id_funs = build_file_identifier_funs(schema.file_identifier)
     file_ext_funs = build_file_extension_funs(schema.file_extension)
@@ -54,25 +62,35 @@ defmodule Flatbuf.Codegen.Table do
 
     # An empty table has nothing to read in decode_at; underscore the
     # params to avoid the "variable is unused" warning the compiler
-    # would otherwise emit on the generated source. Same deal for the
-    # verifier's inline_size: only field clauses consume it.
+    # would otherwise emit on the generated source.
     has_fields? = t.fields != []
     buf_param = if has_fields?, do: "buf", else: "_buf"
     pos_param = if has_fields?, do: "pos", else: "_pos"
-    inline_size_param = if has_fields?, do: "inline_size", else: "_inline_size"
 
     source = """
     defmodule #{module_name} do
-      @moduledoc "Generated from FlatBuffers table #{t.name}. Do not edit."
+      #{Flatbuf.Codegen.moduledoc(opts, "Generated from FlatBuffers table #{t.name}. Do not edit.")}
 
       alias #{inspect(wire_module)}, as: Wire
     #{behaviour_decl}#{file_id_funs}#{file_ext_funs}
     #{derives}  defstruct #{defstruct_fields}
       @type t :: #{type_spec}
     #{encode_funs}#{json_top}
-      @doc "Decode a table at absolute position `pos` within `buf`."
-      @spec decode_at(binary(), non_neg_integer()) :: t()
-      def decode_at(#{buf_param}, #{pos_param}) do
+      @doc \"\"\"
+      Decode a table at absolute position `pos` within `buf`.
+
+      Takes the same `:max_depth` / `:budget` options as `decode/2`
+      and raises `ArgumentError` when a limit is exceeded.
+      \"\"\"
+      @spec decode_at(binary(), non_neg_integer(), keyword()) :: t()
+      def decode_at(buf, pos, opts \\\\ []) when is_list(opts) do
+        Wire.with_limits(buf, opts, &decode_at(buf, pos, &1, &2))
+      end
+
+      @doc false
+      def decode_at(#{buf_param}, #{pos_param}, depth, budget) do
+        Wire.charge_table(depth, budget)
+
         %__MODULE__{
     #{decode_at_body}    }
       end
@@ -80,6 +98,19 @@ defmodule Flatbuf.Codegen.Table do
       @doc "Build this table inside an existing builder. Returns `{builder, addr}`."
       def build(builder, value) when is_map(value) do
     #{required_check}#{build_body}  end
+    #{json_maps}#{verify_funs}
+    #{accessor_funs}end
+    """
+
+    {module_atom, source}
+  end
+
+  defp build_json_maps(t, schema, ns) do
+    to_json_map_body = build_to_json_map(t, schema, ns)
+    from_json_map_body = build_from_json_map(t, schema, ns)
+    always_emit_keys = always_emit_keys(t)
+
+    """
 
       @doc false
       def __to_json_map__(value) when is_map(value) do
@@ -95,23 +126,29 @@ defmodule Flatbuf.Codegen.Table do
         %__MODULE__{
     #{from_json_map_body}    }
       end
+    """
+  end
+
+  defp build_verify_funs(t, schema, ns) do
+    verify_body = build_verify_at(t, schema, ns)
+    verify_top = build_verify_top()
+    # Only field clauses consume the verifier's inline_size.
+    inline_size_param = if t.fields != [], do: "inline_size", else: "_inline_size"
+
+    """
     #{verify_top}
       @doc false
-      def __verify_at__(_buf, _pos, 0), do: {:error, :depth_exceeded, []}
+      def __verify_at__(_buf, _pos, 0, _budget), do: {:error, :depth_exceeded, []}
 
-      def __verify_at__(buf, pos, #{if recurses?(t), do: "depth", else: "_depth"}) do
-        case Wire.verify_table_header(buf, pos) do
+      def __verify_at__(buf, pos, #{if recurses?(t), do: "depth", else: "_depth"}, budget) do
+        case Wire.verify_table_header(buf, pos, budget) do
           {:ok, _vt_pos, _vt_size, #{inline_size_param}} ->
     #{verify_body}
           {:error, reason} ->
             {:error, reason, []}
         end
       end
-
-    #{accessor_funs}end
     """
-
-    {module_atom, source}
   end
 
   # -----------------------------------------------------------------------
@@ -256,20 +293,44 @@ defmodule Flatbuf.Codegen.Table do
   defp build_decode_at(t, _schema) do
     t.fields
     |> Enum.map_join("", fn f ->
-      "      #{f.name}: decode_field_#{f.name}(buf, pos),\n"
+      if limited_field?(f.type) do
+        "      #{f.name}: decode_field_#{f.name}(buf, pos, depth - 1, budget),\n"
+      else
+        "      #{f.name}: decode_field_#{f.name}(buf, pos),\n"
+      end
     end)
     |> trim_trailing_comma()
   end
 
-  defp build_accessors(t, schema, ns) do
+  # Fields whose decode can visit further tables or iterate a vector
+  # take the `(depth, budget)` pair so the decode limits apply; plain
+  # inline fields (scalars, enums, structs) and strings are O(1) and
+  # keep the two-argument reader.
+  defp limited_field?({:table, _}), do: true
+  defp limited_field?({:union, _}), do: true
+  defp limited_field?({:vector, _}), do: true
+  defp limited_field?(_), do: false
+
+  # Whether a limited field's reader actually consumes `depth` (only
+  # the ones that can reach another table do); the rest underscore it.
+  defp field_uses_depth?({:vector, inner}), do: field_uses_depth?(inner)
+  defp field_uses_depth?({:table, _}), do: true
+  defp field_uses_depth?({:union, _}), do: true
+  defp field_uses_depth?(_), do: false
+
+  defp build_accessors(t, schema, ns, accessors?) do
     per_field =
       Enum.map_join(t.fields, "\n", fn f ->
-        field_decoder(f, schema, ns) <>
-          nested_flatbuffer_accessor(f, schema, t, ns) <>
-          keyed_lookup_accessor(f, schema, ns)
+        field_decoder(f, schema, ns, accessors?) <>
+          if accessors? do
+            nested_flatbuffer_accessor(f, schema, t, ns) <>
+              keyed_lookup_accessor(f, schema, ns)
+          else
+            ""
+          end
       end)
 
-    per_field <> key_introspection(t)
+    per_field <> if(accessors?, do: key_introspection(t), else: "")
   end
 
   # If this table has a `(key)`-marked field, expose:
@@ -384,14 +445,44 @@ defmodule Flatbuf.Codegen.Table do
     end
   end
 
-  defp field_decoder(f, schema, ns) do
+  # With accessors enabled every field reader is public API: plain
+  # fields as `decode_field_<name>/2`; limited fields additionally get a
+  # `/2` wrapper that sets up fresh default limits around the internal
+  # `/4` reader. Without accessors the readers are private and the
+  # wrappers are not emitted.
+  defp field_decoder(f, schema, ns, accessors?) do
     body = field_decode_body(f, schema, ns)
+    def_kw = if accessors?, do: "def", else: "defp"
 
-    """
-      @doc \"Read field `#{f.name}` from a table at position `pos`. Returns the field value or its default.\"
-      def decode_field_#{f.name}(buf, pos) do
-    #{body}  end
-    """
+    doc =
+      "  @doc \"Read field `#{f.name}` from a table at position `pos`. Returns the field value or its default.\"\n"
+
+    if limited_field?(f.type) do
+      depth_param = if field_uses_depth?(f.type), do: "depth", else: "_depth"
+
+      wrapper =
+        if accessors? do
+          """
+          #{doc}  def decode_field_#{f.name}(buf, pos) do
+              Wire.with_limits(buf, [], &decode_field_#{f.name}(buf, pos, &1, &2))
+            end
+
+            @doc false
+          """
+        else
+          ""
+        end
+
+      """
+      #{wrapper}  #{def_kw} decode_field_#{f.name}(buf, pos, #{depth_param}, budget) do
+      #{body}  end
+      """
+    else
+      """
+      #{if accessors?, do: doc, else: ""}  #{def_kw} decode_field_#{f.name}(buf, pos) do
+      #{body}  end
+      """
+    end
   end
 
   defp field_decode_body(f, schema, ns) do
@@ -415,7 +506,7 @@ defmodule Flatbuf.Codegen.Table do
                     value_o ->
                       disc = Wire.read_#{u}(buf, pos + type_o)
                       abs_pos = Wire.follow_uoffset(buf, pos + value_o)
-                      #{fqn_to_module(fqn, ns)}.decode_variant(buf, disc, abs_pos)
+                      #{fqn_to_module(fqn, ns)}.decode_variant(buf, disc, abs_pos, depth, budget)
                   end
               end
         """
@@ -446,6 +537,8 @@ defmodule Flatbuf.Codegen.Table do
                       if count == 0 do
                         []
                       else
+                        Wire.charge(budget, count * #{sz + 4})
+
                         for i <- 0..(count - 1) do
                           case Wire.read_#{u}(buf, Wire.vector_elem_pos(types_abs, i, #{sz})) do
                             0 ->
@@ -454,7 +547,7 @@ defmodule Flatbuf.Codegen.Table do
                             disc ->
                               elem_pos = Wire.vector_elem_pos(values_abs, i, 4)
                               abs_pos = Wire.follow_uoffset(buf, elem_pos)
-                              #{fqn_to_module(fqn, ns)}.decode_variant(buf, disc, abs_pos)
+                              #{fqn_to_module(fqn, ns)}.decode_variant(buf, disc, abs_pos, depth, budget)
                           end
                         end
                       end
@@ -487,7 +580,7 @@ defmodule Flatbuf.Codegen.Table do
               "#{fqn_to_module(fqn, ns)}.decode_at(buf, pos + o)"
 
             {:table, fqn} ->
-              "#{fqn_to_module(fqn, ns)}.decode_at(buf, Wire.follow_uoffset(buf, pos + o))"
+              "#{fqn_to_module(fqn, ns)}.decode_at(buf, Wire.follow_uoffset(buf, pos + o), depth, budget)"
           end
 
         "      case Wire.read_vtable_field(buf, pos, #{f.vtable_slot}) do\n        0 -> #{default_lit}\n        o -> #{read_expr}\n      end\n"
@@ -520,7 +613,7 @@ defmodule Flatbuf.Codegen.Table do
 
         {:table, fqn} ->
           {4, 4,
-           "#{fqn_to_module(fqn, ns)}.decode_at(buf, Wire.follow_uoffset(buf, Wire.vector_elem_pos(abs, i, 4)))"}
+           "#{fqn_to_module(fqn, ns)}.decode_at(buf, Wire.follow_uoffset(buf, Wire.vector_elem_pos(abs, i, 4)), depth, budget)"}
 
         {:union, _fqn} ->
           # Unreachable: vectors of unions take the dedicated
@@ -529,8 +622,6 @@ defmodule Flatbuf.Codegen.Table do
           {4, 4, "nil"}
       end
 
-    _ = elem_size
-
     """
     (
               abs = Wire.follow_uoffset(buf, pos + o)
@@ -538,6 +629,8 @@ defmodule Flatbuf.Codegen.Table do
               if count == 0 do
                 []
               else
+                Wire.charge(budget, count * #{elem_size})
+
                 for i <- 0..(count - 1) do
                   #{read_elem}
                 end
@@ -551,7 +644,10 @@ defmodule Flatbuf.Codegen.Table do
   # Encode (top-level)
   # -----------------------------------------------------------------------
 
-  defp build_encode_top(file_id) do
+  defp build_encode_top(file_id, verify?) do
+    verify_hint =
+      if verify?, do: " For\n  untrusted input, call `verify/2` first.", else: ""
+
     finish_opts =
       case file_id do
         nil -> "[]"
@@ -571,16 +667,34 @@ defmodule Flatbuf.Codegen.Table do
 
       Returns `{:ok, t()}` on success or `{:error, {:malformed_buffer, exception}}`
       if the buffer is truncated or has out-of-range offsets. Other
-      exceptions (programmer bugs in the caller, etc.) propagate. For
-      untrusted input, call `verify/2` first.
+      exceptions (programmer bugs in the caller, etc.) propagate.#{verify_hint}
+
+      Decoding is bounded so a small hostile buffer cannot demand
+      unbounded work (FlatBuffers offsets may legally point many times
+      at one shared subtree):
+
+      ## Options
+
+        * `:max_depth` — how many levels of nested tables to follow
+          before failing with `{:error, :depth_exceeded}` (default: 64).
+        * `:budget` — how much data the decode may visit before failing
+          with `{:error, :budget_exceeded}`, in bytes: each table
+          visited costs 4, each vector element its size in bytes.
+          Defaults to the buffer's byte size (at least 1024), which a
+          buffer that shares no subtrees cannot exceed. Pass an integer
+          or `:infinity`.
       \"\"\"
-      @spec decode(binary()) :: {:ok, t()} | {:error, {:malformed_buffer, Exception.t()}}
-      def decode(buf) when is_binary(buf) do
+      @spec decode(binary(), keyword()) :: {:ok, t()} | {:error, term()}
+      def decode(buf, opts \\\\ []) when is_binary(buf) and is_list(opts) do
+        {depth, budget} = Wire.limits(buf, opts)
+
         try do
-          {:ok, decode_at(buf, Wire.root_table_pos(buf))}
+          {:ok, decode_at(buf, Wire.root_table_pos(buf), depth, budget)}
         rescue
           e in [MatchError, ArgumentError, FunctionClauseError] ->
             {:error, {:malformed_buffer, e}}
+        catch
+          {:flatbuf_limit, reason} -> {:error, reason}
         end
       end
 
@@ -588,14 +702,16 @@ defmodule Flatbuf.Codegen.Table do
       Decode a size-prefixed buffer whose root is this table.
 
       The leading 4-byte little-endian size is stripped; the remainder is
-      decoded as a standard buffer.
+      decoded as a standard buffer. Takes the same options as `decode/2`.
       \"\"\"
-      @spec decode_size_prefixed(binary()) :: {:ok, t()} | {:error, term()}
-      def decode_size_prefixed(<<size::little-32, rest::binary>>) when byte_size(rest) >= size do
-        decode(binary_part(rest, 0, size))
+      @spec decode_size_prefixed(binary(), keyword()) :: {:ok, t()} | {:error, term()}
+      def decode_size_prefixed(buf, opts \\\\ [])
+
+      def decode_size_prefixed(<<size::little-32, rest::binary>>, opts) when byte_size(rest) >= size do
+        decode(binary_part(rest, 0, size), opts)
       end
 
-      def decode_size_prefixed(buf) when is_binary(buf) do
+      def decode_size_prefixed(buf, _opts) when is_binary(buf) do
         {:error, :truncated_size_prefix}
       end
 
@@ -676,7 +792,8 @@ defmodule Flatbuf.Codegen.Table do
       Checks every offset is within the buffer, vtables are well-formed,
       strings have their null terminator, vectors don't claim to extend
       past the buffer, required fields are present, and sub-tables are
-      recursively verified up to `:max_depth` levels deep. Returns `:ok`
+      recursively verified up to `:max_depth` levels deep and
+      a total visit `:budget`. Returns `:ok`
       on success, `{:error, reason, path}` on the first problem
       encountered.
 
@@ -692,15 +809,21 @@ defmodule Flatbuf.Codegen.Table do
         * `:max_depth` — how many levels of nested tables/union values
           to follow before failing with reason `:depth_exceeded`
           (default: 64).
+        * `:budget` — how much data the verifier may visit before
+          failing with reason `:budget_exceeded`, in bytes: each table
+          visited costs 4, each element of a vector of strings, tables,
+          or unions its size in bytes. Defaults to the buffer's byte
+          size (at least 1024), which a buffer that shares no subtrees
+          cannot exceed. Pass an integer or `:infinity`.
       \"\"\"
       @spec verify(binary(), keyword()) ::
               :ok | {:error, term(), [atom() | non_neg_integer()]}
-      def verify(buf, opts \\\\ []) when is_binary(buf) do
-        max_depth = Keyword.get(opts, :max_depth, 64)
+      def verify(buf, opts \\\\ []) when is_binary(buf) and is_list(opts) do
+        {max_depth, budget} = Wire.limits(buf, opts)
 
         with :ok <- Wire.verify_size(buf, 4),
              {:ok, root_pos} <- Wire.verify_follow_uoffset(buf, 0) do
-          __verify_at__(buf, root_pos, max_depth)
+          __verify_at__(buf, root_pos, max_depth, budget)
         else
           {:error, reason} -> {:error, reason, []}
         end
@@ -1428,7 +1551,7 @@ defmodule Flatbuf.Codegen.Table do
                     o ->
                       with :ok <- Wire.verify_inline_field(inline_size, o, 4),
                            {:ok, abs_pos} <- Wire.verify_follow_uoffset(buf, pos + o) do
-                        #{mod}.__verify_at__(buf, abs_pos, depth - 1)
+                        #{mod}.__verify_at__(buf, abs_pos, depth - 1, budget)
                       end
                   end),
                  #{inspect(f.name)})
@@ -1451,7 +1574,7 @@ defmodule Flatbuf.Codegen.Table do
                             with :ok <- Wire.verify_inline_field(inline_size, value_o, 4),
                                  {:ok, abs_pos} <- Wire.verify_follow_uoffset(buf, pos + value_o) do
                               disc = Wire.read_#{u}(buf, pos + type_o)
-                              #{mod}.__verify_variant__(buf, disc, abs_pos, depth - 1)
+                              #{mod}.__verify_variant__(buf, disc, abs_pos, depth - 1, budget)
                             end
                         end
                       end
@@ -1501,7 +1624,8 @@ defmodule Flatbuf.Codegen.Table do
                        :ok <-
                          (if types_count == values_count,
                             do: :ok,
-                            else: {:error, {:union_vector_count_mismatch, types_count, values_count}}) do
+                            else: {:error, {:union_vector_count_mismatch, types_count, values_count}}),
+                       :ok <- Wire.verify_charge(budget, types_count * #{sz + 4}) do
                     Enum.reduce_while(0..(types_count - 1)//1, :ok, fn i, _ ->
                       case Wire.read_#{u}(buf, Wire.vector_elem_pos(types_pos, i, #{sz})) do
                         0 ->
@@ -1510,7 +1634,7 @@ defmodule Flatbuf.Codegen.Table do
                         disc ->
                           with {:ok, abs_pos} <-
                                  Wire.verify_follow_uoffset(buf, Wire.vector_elem_pos(vals_pos, i, 4)),
-                               :ok <- #{mod}.__verify_variant__(buf, disc, abs_pos, depth - 1) do
+                               :ok <- #{mod}.__verify_variant__(buf, disc, abs_pos, depth - 1, budget) do
                             {:cont, :ok}
                           else
                             err -> {:halt, Wire.verify_path(err, i)}
@@ -1524,34 +1648,53 @@ defmodule Flatbuf.Codegen.Table do
   end
 
   defp verify_vector_field(f, inner, schema, ns) do
-    {elem_size, elem_verifier} = vector_elem_verify(inner, schema, ns)
-
-    """
-    :ok <- Wire.verify_path(
-             (case Wire.read_vtable_field(buf, pos, #{f.vtable_slot}) do
-                0 -> :ok
-                o ->
-                  with :ok <- Wire.verify_inline_field(inline_size, o, 4),
-                       {:ok, vec_pos} <- Wire.verify_follow_uoffset(buf, pos + o),
-                       {:ok, count} <- Wire.verify_vector_at(buf, vec_pos, #{elem_size}) do
-                    Enum.reduce_while(0..(count - 1)//1, :ok, fn i, _acc ->
-                      elem_pos = Wire.vector_elem_pos(vec_pos, i, #{elem_size})
-                      case #{elem_verifier} do
-                        :ok -> {:cont, :ok}
-                        err -> {:halt, Wire.verify_path(err, i)}
+    case vector_elem_verify(inner, schema, ns) do
+      # Fixed-size inline elements (scalars, enums, structs):
+      # `Wire.verify_vector_at/3` has already bounds-checked the whole
+      # `count * elem_size` span, so there is nothing left to check per
+      # element.
+      {elem_size, :inline} ->
+        """
+        :ok <- Wire.verify_path(
+                 (case Wire.read_vtable_field(buf, pos, #{f.vtable_slot}) do
+                    0 -> :ok
+                    o ->
+                      with :ok <- Wire.verify_inline_field(inline_size, o, 4),
+                           {:ok, vec_pos} <- Wire.verify_follow_uoffset(buf, pos + o),
+                           {:ok, _count} <- Wire.verify_vector_at(buf, vec_pos, #{elem_size}) do
+                        :ok
                       end
-                    end)
-                  end
-              end),
-             #{inspect(f.name)})
-    """
+                  end),
+                 #{inspect(f.name)})
+        """
+
+      {elem_size, elem_verifier} ->
+        """
+        :ok <- Wire.verify_path(
+                 (case Wire.read_vtable_field(buf, pos, #{f.vtable_slot}) do
+                    0 -> :ok
+                    o ->
+                      with :ok <- Wire.verify_inline_field(inline_size, o, 4),
+                           {:ok, vec_pos} <- Wire.verify_follow_uoffset(buf, pos + o),
+                           {:ok, count} <- Wire.verify_vector_at(buf, vec_pos, #{elem_size}),
+                           :ok <- Wire.verify_charge(budget, count * #{elem_size}) do
+                        Enum.reduce_while(0..(count - 1)//1, :ok, fn i, _acc ->
+                          elem_pos = Wire.vector_elem_pos(vec_pos, i, #{elem_size})
+                          case #{elem_verifier} do
+                            :ok -> {:cont, :ok}
+                            err -> {:halt, Wire.verify_path(err, i)}
+                          end
+                        end)
+                      end
+                  end),
+                 #{inspect(f.name)})
+        """
+    end
   end
 
   # Returns {elem_size, verify_expr} where verify_expr uses `elem_pos`,
   # `buf`, and `depth` and produces :ok or {:error, _}.
-  defp vector_elem_verify({:scalar, kind}, _, _ns),
-    do:
-      {Schema.scalar_size(kind), "Wire.verify_bounds(buf, elem_pos, #{Schema.scalar_size(kind)})"}
+  defp vector_elem_verify({:scalar, kind}, _, _ns), do: {Schema.scalar_size(kind), :inline}
 
   defp vector_elem_verify(:string, _, _ns),
     do:
@@ -1560,26 +1703,21 @@ defmodule Flatbuf.Codegen.Table do
 
   defp vector_elem_verify({:enum, fqn}, schema, _ns) do
     %SchemaEnum{underlying_type: u} = Schema.get(schema, fqn)
-    sz = Schema.scalar_size(u)
-    {sz, "Wire.verify_bounds(buf, elem_pos, #{sz})"}
+    {Schema.scalar_size(u), :inline}
   end
 
   defp vector_elem_verify({:struct, fqn}, schema, _ns) do
     %SchemaStruct{size: sz} = Schema.get(schema, fqn)
-    {sz, "Wire.verify_bounds(buf, elem_pos, #{sz})"}
+    {sz, :inline}
   end
 
   defp vector_elem_verify({:table, fqn}, _, ns),
     do:
       {4,
-       "(case Wire.verify_follow_uoffset(buf, elem_pos) do {:ok, tp} -> #{fqn_to_module(fqn, ns)}.__verify_at__(buf, tp, depth - 1); e -> e end)"}
+       "(case Wire.verify_follow_uoffset(buf, elem_pos) do {:ok, tp} -> #{fqn_to_module(fqn, ns)}.__verify_at__(buf, tp, depth - 1, budget); e -> e end)"}
 
-  defp vector_elem_verify({:union, _fqn}, _, _ns) do
-    # Vectors of unions are handled specially in verify_field/3 above
-    # (they take two parallel vtable slots). This clause shouldn't be
-    # reached, but kept for safety.
-    {4, "Wire.verify_bounds(buf, elem_pos, 4)"}
-  end
+  # Vectors of unions never reach here: `verify_field/3` routes them to
+  # `verify_union_vector_field/4` (two parallel vtable slots).
 
   # -----------------------------------------------------------------------
   # JSON map builders
@@ -1656,7 +1794,10 @@ defmodule Flatbuf.Codegen.Table do
           """
 
         _ ->
-          expr = from_json_value_expr(f.type, "v", schema, ns)
+          # `v` is known non-nil inside the `v ->` clause below, so the
+          # top-level conversion skips the nil guard the vector-element
+          # form needs (the type checker flags the dead comparison).
+          expr = from_json_present_expr(f.type, "v", schema, ns)
           # `(hash: "fnv1_32")` accepts a JSON string at the input side
           # and hashes it. JSON values that are already integers pass
           # through `Wire.maybe_hash/2` unchanged.
@@ -1704,6 +1845,15 @@ defmodule Flatbuf.Codegen.Table do
   # Unreachable: union fields (and vectors of unions) are handled by
   # the dedicated branches in `build_to_json_map`; kept for totality.
   defp to_json_value_expr({:union, _}, _val, _schema, _ns), do: "nil"
+
+  defp from_json_present_expr({:enum, fqn}, val, _, ns),
+    do: "#{fqn_to_module(fqn, ns)}.__from_json__(#{val})"
+
+  defp from_json_present_expr({kind, fqn}, val, _, ns) when kind in [:struct, :table],
+    do: "#{fqn_to_module(fqn, ns)}.__from_json_map__(#{val})"
+
+  defp from_json_present_expr(type, val, schema, ns),
+    do: from_json_value_expr(type, val, schema, ns)
 
   defp from_json_value_expr({:scalar, k}, val, _, _ns) when k in [:f32, :f64] do
     "(case #{val} do \"nan\" -> :nan; \"inf\" -> :infinity; \"-inf\" -> :neg_infinity; v -> v end)"
